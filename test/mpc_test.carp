@@ -1,0 +1,277 @@
+;; =============================================================================
+;; carp-mpc / test/mpc_test.carp
+;; Verification Suite for `carp-mpc`:
+;;   1. `MpcSpline` C^1 Smoothstep Interpolation & Product-Space Perturbation
+;;   2. `DialMpc` + `LatentWorldModel` Solves Nonlinear Control Task, Anneals
+;;      `sigma`, Widens on TD-Surprise, & Pools Multi-Batch Rollouts
+;;   3. `ManifoldMppi` Facing a Symmetric Cylindrical Pillar Obstacle:
+;;      Explicitly proves Homotopy-Cluster Softmax routes cleanly around ONE flank
+;;      (`|x| > 1.30`, outside rock) while Naive Global Softmax averages into the
+;;      pillar center (`|x| < 0.25`, inside solid rock!), + Commitment Hysteresis
+;;      + `0 deg -> 90 deg -> 180 deg` Ceiling Geodesic Parallel Transport!
+;;   4. Live Radeon RX 580 `WGPUComputePipeline` Compilation of All `MpcWGSL` Shaders!
+;; =============================================================================
+
+(load "Test.carp")
+(load "WGPU.carp")
+(load "../carp-mpc.carp")
+
+(use Test)
+(use Double)
+(use Vector3)
+
+(defn approx= [a b eps]
+  (< (Double.abs (- a b)) eps))
+
+(defn verify-wgsl-pipeline [ctx wgsl entry]
+  (match (WGPU.create-pipeline ctx wgsl entry)
+    (Result.Error e)
+      (do
+        (println* "WGSL compile error (" entry "): " &e)
+        false)
+    (Result.Success pipe)
+      (do
+        (WGPU.free-pipeline pipe)
+        true)))
+
+(defn flat-cand-eval [cand]
+  (* 0.0 (Double.from-int @(MpcCandidate.n-knots cand))))
+
+;; Nonlinear 4D cyclic-coupled controlled plant for `LatentWorldModel` + `DialMpc`
+;; Matches saturating residual dynamics with saturation boundary at `+-1.45`!
+(defn nl-plant-step [z act]
+  (let [z0 @(Array.unsafe-nth z 0)
+        z1 @(Array.unsafe-nth z 1)
+        z2 @(Array.unsafe-nth z 2)
+        z3 @(Array.unsafe-nth z 3)
+        a0 @(Array.unsafe-nth act 0)
+        a1 @(Array.unsafe-nth act 1)
+        a2 @(Array.unsafe-nth act 2)
+        a3 @(Array.unsafe-nth act 3)]
+    [(NnAct.clamp-val (+ (* 0.94 z0) (* 0.32 (Double.tanh (+ (* 0.35 z1) (* 1.10 a0))))) -1.45 1.45)
+     (NnAct.clamp-val (+ (* 0.94 z1) (* 0.32 (Double.tanh (+ (* 0.35 z2) (* 1.10 a1))))) -1.45 1.45)
+     (NnAct.clamp-val (+ (* 0.94 z2) (* 0.32 (Double.tanh (+ (* 0.35 z3) (* 1.10 a2))))) -1.45 1.45)
+     (NnAct.clamp-val (+ (* 0.94 z3) (* 0.32 (Double.tanh (+ (* 0.35 z0) (* 1.10 a3))))) -1.45 1.45)]))
+
+(defn nl-goal-dist2 [z]
+  (let [d0 (- @(Array.unsafe-nth z 0)  1.45)
+        d1 (- @(Array.unsafe-nth z 1) -1.45)
+        d2 (- @(Array.unsafe-nth z 2)  1.45)
+        d3 (- @(Array.unsafe-nth z 3) -1.45)]
+    (+ (+ (* d0 d0) (* d1 d1)) (+ (* d2 d2) (* d3 d3)))))
+
+;; Symmetric Cylindrical Pillar (`r = 1.15 m` at `(0, y, 0)`) on Flat Floor (`y = 0`)
+(defn floor-and-pillar-sdf [p]
+  (let [x     @(Vector3.x p)
+        y     @(Vector3.y p)
+        z     @(Vector3.z p)
+        d-flr y
+        d-cyl (- (Double.sqrt (+ (* x x) (* z z))) 1.15)]
+    (if (< d-cyl d-flr) d-cyl d-flr)))
+
+(defn pillar-only-sdf [p]
+  (let [x @(Vector3.x p)
+        z @(Vector3.z p)]
+    (- (Double.sqrt (+ (* x x) (* z z))) 1.15)))
+
+;; Enclosed Room Box Cavity SDF (`[-4, 4] x [0, 3.0] x [-4, 4]`):
+;; Positive inside open air; `0.0` on floor (`y=0`), vertical wall (`z=4`), AND ceiling (`y=3.0`)!
+(defn room-cavity-sdf [p]
+  (let [x     @(Vector3.x p)
+        y     @(Vector3.y p)
+        z     @(Vector3.z p)
+        d-flr y
+        d-cei (- 3.0 y)
+        d-wal (- 3.0 z)
+        d-wx  (- 4.0 (Double.abs x))
+        m1    (if (< d-flr d-cei) d-flr d-cei)
+        m2    (if (< d-wal d-wx)  d-wal d-wx)]
+    (if (< m1 m2) m1 m2)))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; -----------------------------------------------------------------------
+      ;; 1. `MpcSpline` C^1 Smoothstep Interpolation & Product-Space Perturbation
+      ;; -----------------------------------------------------------------------
+      (let [cand (MpcSpline.new-candidate 3 2 2 1 1.0)]
+        (do
+          (MpcSpline.set-knot! &cand 0 0 -0.8)
+          (MpcSpline.set-knot! &cand 1 0  0.2)
+          (MpcSpline.set-knot! &cand 2 0  1.0)
+          (let [m-start (MpcSpline.eval-motor-at &cand 0.0)
+                m-mid   (MpcSpline.eval-motor-at &cand 0.5)
+                m-end   (MpcSpline.eval-motor-at &cand 1.0)
+                ;; Check C^1 zero-derivative smoothness at middle knot u = 0.5
+                m-pre   (MpcSpline.eval-motor-at &cand 0.499)
+                m-pst   (MpcSpline.eval-motor-at &cand 0.501)
+                slope-k (/ (Double.abs (- @(Array.unsafe-nth &m-pst 0) @(Array.unsafe-nth &m-pre 0))) 0.002)]
+            (do
+              (set! state (Test.assert-true &state
+                            (and (approx= -0.8 @(Array.unsafe-nth &m-start 0) 0.000001)
+                                 (and (approx= 0.2 @(Array.unsafe-nth &m-mid 0) 0.000001)
+                                      (approx= 1.0 @(Array.unsafe-nth &m-end 0) 0.000001)))
+                            "MpcSpline interpolates exact knot values at u = 0.0, 0.5, 1.0"))
+              (set! state (Test.assert-true &state (< slope-k 0.02)
+                            "MpcSpline has C^1 zero-slope continuity across interior knots"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 2. `DialMpc` + `LatentWorldModel` Nonlinear Control & `sigma` Annealing
+      ;; -----------------------------------------------------------------------
+      (let [wm      (LatentWorldModel.new 4 4 777)
+            critic  (TdLambdaCritic.new 4 0.90 0.80 0.04 888)
+            mpc     (DialMpc.new 24 6 3 3 4 2 1 1.0 8) ;; 3 pools x 24 = 72 trajectories!
+            z-state [-0.80 0.70 -0.65 0.55]
+            d2-init (nl-goal-dist2 &z-state)]
+        (do
+          (LatentWorldModel.set-reg-k! &wm 0.0)
+          ;; Pre-train `LatentWorldModel` via online single-step SGD on nonlinear plant transitions
+          (for [tr 0 1200]
+            (let [sd  (+ 20000 (* tr 17))
+                  zp  [(* 1.1 (nn-pcg-sym sd))
+                       (* 1.1 (nn-pcg-sym (+ sd 1)))
+                       (* 1.1 (nn-pcg-sym (+ sd 2)))
+                       (* 1.1 (nn-pcg-sym (+ sd 3)))]
+                  act [(nn-pcg-sym (+ sd 4))
+                       (nn-pcg-sym (+ sd 5))
+                       (nn-pcg-sym (+ sd 6))
+                       (nn-pcg-sym (+ sd 7))]
+                  zn  (nl-plant-step &zp &act)
+                  rt  (+ (+ (* 0.60 @(Array.unsafe-nth &zn 0))
+                            (* -0.60 @(Array.unsafe-nth &zn 1)))
+                         (+ (* 0.60 @(Array.unsafe-nth &zn 2))
+                            (* -0.60 @(Array.unsafe-nth &zn 3))))]
+              (ignore (LatentWorldModel.train-step! &wm &zp &act &zn rt 0.095))))
+
+          (let [sig-init (DialMpc.mean-sigma &mpc)
+                nom-warm (MpcSpline.new-candidate 3 4 2 1 1.0)]
+            (do
+              ;; Closed-loop receding-horizon control using `DialMpc` planning strictly inside `LatentWorldModel`!
+              (for [step-t 0 22]
+                (let [best-c (DialMpc.plan-world-model!
+                               &mpc &wm &critic &z-state &nom-warm 0.92 0.02 0.0 (+ 3000 (* step-t 41)))
+                      u-exec (MpcSpline.eval-motor-at &best-c 0.0)
+                      z-next (nl-plant-step &z-state &u-exec)]
+                  (do
+                    (set! nom-warm best-c)
+                    (set! z-state z-next))))
+
+              (let [sig-annealed (DialMpc.mean-sigma &mpc)
+                    ;; Verify state aligned strongly with positive reward target `(+, -, +, -)`
+                    aligned-ok   (and (> @(Array.unsafe-nth &z-state 0) 0.55)
+                                      (and (< @(Array.unsafe-nth &z-state 1) -0.50)
+                                           (and (> @(Array.unsafe-nth &z-state 2) 0.45)
+                                                (< @(Array.unsafe-nth &z-state 3) -0.45))))
+                    d2-final     (nl-goal-dist2 &z-state)]
+                (do
+                  (set! state (Test.assert-true &state (and aligned-ok (< d2-final (* d2-init 0.15)))
+                                "DialMpc + LatentWorldModel solves 4D nonlinear control task (>6x error reduction)"))
+                  (set! state (Test.assert-true &state (< sig-annealed (* sig-init 0.68))
+                                "DialMpc anneals exploration covariance sigma downward as elites converge"))
+
+                  ;; Trigger a TD-surprise spike (1.0) and verify sigma widens for re-exploration!
+                  (let [nom2   (MpcSpline.new-candidate 3 4 2 1 1.0)
+                        flat-f flat-cand-eval
+                        _p     (DialMpc.plan! &mpc &nom2 &flat-f 1.0 9999)
+                        sig-w  (DialMpc.mean-sigma &mpc)]
+                    (set! state (Test.assert-true &state (> sig-w sig-annealed)
+                                  "DialMpc widens sigma upon negative-TD surprise burst")))))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 3. `ManifoldMppi` Facing Symmetric Cylindrical Pillar Obstacle
+      ;;    + Commitment Hysteresis + `0 -> 90 -> 180 deg` Ceiling Geodesic Transport!
+      ;; -----------------------------------------------------------------------
+      (let [mm-pil (ManifoldMppi.new 64 24 0.16 0.30 2.10)
+            _nj    (ManifoldMppi.set-allow-jumps! &mm-pil false)
+            sdf-p  floor-and-pillar-sdf
+            p-strt (Vector3.init 0.0 0.30 -2.75)
+            f-hint (Vector3.init 0.0 0.0 1.0)
+            p-goal (Vector3.init 0.0 0.30  3.20)
+            plan1  (ManifoldMppi.plan! &mm-pil &sdf-p &p-strt &f-hint &p-goal false 4242)
+            win1   @(ManifoldPlan.waypoint &plan1)
+            naiv1  @(ManifoldPlan.naive-waypoint &plan1)
+            d-win  (floor-and-pillar-sdf &win1)
+            d-pcyl (pillar-only-sdf &win1)
+            d-ncyl (pillar-only-sdf &naiv1)]
+        (do
+          (set! state (Test.assert-true &state
+                        (and (< (Double.abs @(Vector3.x &naiv1)) (* (Double.abs @(Vector3.x &win1)) 0.50))
+                             (< d-ncyl -0.25))
+                        "Unclustered naive global MPPI softmax averages symmetric L/R flanks straight into solid pillar (SDF < -0.25)"))
+          (set! state (Test.assert-true &state
+                        (and (> (Double.abs @(Vector3.x &win1)) 1.35)
+                             (and (> d-pcyl 0.20) (> d-win 0.20)))
+                        "ManifoldMppi Homotopy-Cluster Softmax routes cleanly around ONE pillar flank outside rock"))
+
+          ;; Second frame with different RNG seed: Commitment Hysteresis must keep the same flank sign!
+          (let [plan2 (ManifoldMppi.plan! &mm-pil &sdf-p &p-strt &f-hint &p-goal false 98765)
+                win2  @(ManifoldPlan.waypoint &plan2)]
+            (set! state (Test.assert-true &state
+                          (> (* @(Vector3.x &win1) @(Vector3.x &win2)) 1.5)
+                          "ManifoldMppi commitment hysteresis locks chosen flank without left/right flip-flopping")))))
+
+      ;; Direct `SO(3)` geodesic parallel-transport walk: `0 deg` floor -> `90 deg` wall -> `180 deg` ceiling!
+      (let [sdf-rm   room-cavity-sdf
+            gs       (ManifoldGeoState.init
+                       (Vector3.init 0.0 0.30 1.20)
+                       (Vector3.init 0.0 0.0  1.00)
+                       (Vector3.init 0.0 1.0  0.00)
+                       (Vector3.init 0.0 0.0  0.00)
+                       false)
+            saw-wall false
+            saw-ceil false]
+        (do
+          (for [st 0 42]
+            (do
+              (ignore (ManifoldMppi.geodesic-substep! &sdf-rm 0.30 18.5 0.16 0.05 true &gs))
+              ;; On z = 3.0 wall, inward cavity normal points along -Z (nrm.z < -0.85)
+              (when (< @(Vector3.z (ManifoldGeoState.nrm &gs)) -0.85) (set! saw-wall true))
+              ;; On y = 3.0 ceiling, inward cavity normal points straight DOWN -Y (nrm.y < -0.85)
+              (when (< @(Vector3.y (ManifoldGeoState.nrm &gs)) -0.85) (set! saw-ceil true))))
+          (let [ortho-err (Double.abs (Vector3.dot (ManifoldGeoState.tan &gs) (ManifoldGeoState.nrm &gs)))]
+            (do
+              (set! state (Test.assert-true &state (and saw-wall saw-ceil)
+                            "SO(3) geodesic parallel transport walks floor -> 90-deg wall -> 180-deg inverted ceiling"))
+              (set! state (Test.assert-true &state (< ortho-err 0.000001)
+                            "SO(3) geodesic parallel transport preserves exact tangent-normal orthogonality"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 4. Live Radeon RX 580 `WGPU.carp` Pipeline Compilation of All `MpcWGSL` Shaders
+      ;; -----------------------------------------------------------------------
+      (match (WGPU.create-context)
+        (Result.Error e)
+          (do
+            (println* "WGPU context failed: " &e)
+            (set! state (Test.assert-true &state false "WGPU context creation on RX 580")))
+        (Result.Success ctx)
+          (let [hooks @"
+fn mpc_rollout_step(st: ptr<function, vec4<f32>>, a_lo: vec4<f32>, a_hi: vec4<f32>, g_lo: vec4<f32>, step_i: u32, goal: vec4<f32>) -> f32 {
+  *st = clamp(*st * 0.90 + (a_lo * 0.30 + a_hi * 0.05 + cos(g_lo * 4.0) * 0.02), vec4<f32>(-2.5), vec4<f32>(2.5));
+  return -distance(*st, goal) * 0.15 - f32(step_i) * 0.0001;
+}
+fn mpc_terminal_value(st: vec4<f32>, goal: vec4<f32>) -> f32 {
+  return -distance(st, goal) * 1.5;
+}
+"
+                sdf-hook @"
+fn mpc_world_sdf(p: vec3<f32>) -> f32 {
+  return min(p.y, length(p.xz) - 1.15);
+}
+"
+                sh-dial   (MpcWGSL.dial-mpc-rollout-compute-wgsl 20 4 &hooks)
+                sh-reduce (MpcWGSL.dial-mpc-pool-reduce-compute-wgsl 4)
+                sh-manif  (MpcWGSL.manifold-mppi-compute-wgsl &sdf-hook)
+                ok1       (verify-wgsl-pipeline ctx &sh-dial   "cs_main")
+                ok2       (verify-wgsl-pipeline ctx &sh-reduce "cs_main")
+                ok3       (verify-wgsl-pipeline ctx &sh-manif  "cs_main")]
+            (do
+              (WGPU.free-context ctx)
+              (set! state (Test.assert-true &state ok1
+                            "RX 580 WGSL pipeline: MpcWGSL.dial-mpc-rollout-compute-wgsl (pluggable hooks)"))
+              (set! state (Test.assert-true &state ok2
+                            "RX 580 WGSL pipeline: MpcWGSL.dial-mpc-pool-reduce-compute-wgsl"))
+              (set! state (Test.assert-true &state ok3
+                            "RX 580 WGSL pipeline: MpcWGSL.manifold-mppi-compute-wgsl (Homotopy-Cluster SO(3))")))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

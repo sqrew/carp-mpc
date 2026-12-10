@@ -1,0 +1,448 @@
+;; =============================================================================
+;; carp-mpc / manifold_mppi.carp
+;; `SO(3)` Geodesic Parallel-Transport Rollout Planner (`ManifoldMppi`) over
+;; Arbitrary 3D SDF Surfaces `(Fn [(Ref (Vector3 Double))] Double)`:
+;;   - Seamlessly walks `0 deg` floor -> `90 deg` vertical wall -> `180 deg`
+;;     inverted ceiling + Newtonian ballistic jump/parkour arcs!
+;;   - Homotopy-Cluster Softmax: averages trajectories strictly within Euclidean
+;;     basin radius `R_basin` of the winning trajectory so symmetric left/right
+;;     obstacle flanks NEVER average into solid rock!
+;;   - Commitment Hysteresis: locks chosen flank across frames without 60-Hz
+;;     left/right flip-flopping while releasing immediately on 90-deg plane shifts!
+;; =============================================================================
+
+(load-once "../carp-math/transform.carp")
+(load-once "../carp-rl/carp-rl.carp")
+
+(deftype ManifoldGeoState [
+  pos (Vector3 Double)
+  tan (Vector3 Double)
+  nrm (Vector3 Double)
+  vel (Vector3 Double)
+  air Bool
+])
+
+(deftype ManifoldPlan [
+  waypoint       (Vector3 Double) ;; Homotopy-Cluster Softmax manifold-projected 3D waypoint
+  naive-waypoint (Vector3 Double) ;; Unclustered global softmax (exposed for homotopy comparison!)
+  launch-dir     (Vector3 Double) ;; Winning initial unit tangent direction on current surface
+  surf-normal    (Vector3 Double) ;; Current surface unit normal at start pose
+  best-return    Double
+  used-jump      Bool
+])
+
+(deftype ManifoldMppi [
+  n-rays            Int
+  horizon           Int
+  dt                Double
+  surf-offset       Double
+  base-speed        Double
+  temp              Double
+  r-basin           Double
+  hysteresis-margin Double
+  gravity           Double
+  allow-jumps       Bool
+  has-prev          Bool
+  prev-act          (Array Double) ;; [ang0, turn1, turn2, speed]
+  prev-tan          (Vector3 Double)
+  prev-normal       (Vector3 Double)
+  prev-waypoint     (Vector3 Double)
+])
+
+(defmodule ManifoldMppi
+  (defn new [n-rays horizon dt surf-offset r-basin]
+    (let [nr (if (>= n-rays 16) n-rays 64)
+          hz (if (>= horizon 8) horizon 24)]
+      (ManifoldMppi.init
+        nr hz dt surf-offset 3.8 0.72 r-basin 0.44 18.5 true
+        false [0.0 0.0 0.0 3.8]
+        (Vector3.init 0.0 0.0 1.0)
+        (Vector3.init 0.0 1.0 0.0)
+        (Vector3.init 0.0 0.0 0.0))))
+
+  (defn safe-norm3 [v fallback]
+    (let [vx @(Vector3.x v)
+          vy @(Vector3.y v)
+          vz @(Vector3.z v)
+          l2 (+ (+ (* vx vx) (* vy vy)) (* vz vz))]
+      (if (> l2 0.00000001)
+        (let [inv (/ 1.0 (Double.sqrt l2))]
+          (Vector3.init (* vx inv) (* vy inv) (* vz inv)))
+        @fallback)))
+
+  (defn tangent-fallback [n]
+    (let [nx       @(Vector3.x n)
+          axis-ref (if (> (Double.abs nx) 0.85)
+                     (Vector3.init 0.0 0.0 1.0)
+                     (Vector3.init 1.0 0.0 0.0))
+          dn       (Vector3.dot &axis-ref n)
+          pr       (Vector3.sub &axis-ref &(Vector3.mul n dn))
+          def-v    (Vector3.init 1.0 0.0 0.0)]
+      (safe-norm3 &pr &def-v)))
+
+  ;; 4-tap tetrahedral finite-difference 3D SDF surface normal (`shaders_sim.carp` L269-273)
+  (defn sdf-normal [sdf-fn p]
+    (let [e   0.025
+          ne  (- 0.0 e)
+          p0  (Vector3.add p &(Vector3.init e  ne ne))
+          p1  (Vector3.add p &(Vector3.init ne ne e))
+          p2  (Vector3.add p &(Vector3.init ne e  ne))
+          p3  (Vector3.add p &(Vector3.init e  e  e))
+          d0  (~sdf-fn &p0)
+          d1  (~sdf-fn &p1)
+          d2  (~sdf-fn &p2)
+          d3  (~sdf-fn &p3)
+          gx  (+ (- (+ d0 d3) d1) (- 0.0 d2))
+          gy  (+ (- (+ d2 d3) d0) (- 0.0 d1))
+          gz  (+ (- (+ d1 d3) d0) (- 0.0 d2))
+          raw (Vector3.init gx gy gz)
+          up  (Vector3.init 0.0 1.0 0.0)]
+      (safe-norm3 &raw &up)))
+
+  ;; Discrete `SO(3)` parallel transport of tangent vector `t` from normal `n_old` to `n_new`
+  ;; (`t' = normalize(t - (n_old + n_new) * (t . n_new) / max(1 + n_old . n_new, 0.05))`)
+  (defn parallel-transport-tan [tan-dir n-old n-new]
+    (let [fb    (tangent-fallback n-new)
+          denom (+ 1.0 (Vector3.dot n-old n-new))
+          safe-d (if (> denom 0.05) denom 0.05)
+          k-tr  (/ (Vector3.dot tan-dir n-new) safe-d)
+          nsum  (Vector3.add n-old n-new)
+          t1    (Vector3.sub tan-dir &(Vector3.mul &nsum k-tr))
+          t1n   (safe-norm3 &t1 &fb)
+          t2    (Vector3.sub &t1n &(Vector3.mul n-new (Vector3.dot &t1n n-new)))]
+      (safe-norm3 &t2 &fb)))
+
+  ;; Single `SO(3)` geodesic surface-manifold + optional ballistic flight rollout step!
+  ;; Mutates `gs : (Ref ManifoldGeoState)` in-place; returns `true` if a concave dihedral
+  ;; crease (`floor -> wall` or `wall -> ceiling`) was crossed.
+  (defn geodesic-substep! [sdf-fn surf-off grav ds dt-sub allow-cling gs]
+    (if @(ManifoldGeoState.air gs)
+      (let [vel0   (ManifoldGeoState.vel gs)
+            pos0   (ManifoldGeoState.pos gs)
+            v-next (Vector3.init @(Vector3.x vel0)
+                                 (- @(Vector3.y vel0) (* grav dt-sub))
+                                 @(Vector3.z vel0))
+            p-next (Vector3.add pos0 &(Vector3.mul &v-next dt-sub))
+            d-pk   (~sdf-fn &p-next)]
+        (if (< d-pk surf-off)
+          (let [nl     (sdf-normal sdf-fn &p-next)
+                p-land (Vector3.add &p-next &(Vector3.mul &nl (- surf-off d-pk)))
+                fb     (tangent-fallback &nl)
+                v-tan  (Vector3.sub &v-next &(Vector3.mul &nl (Vector3.dot &v-next &nl)))]
+            (do
+              (ManifoldGeoState.set-pos! gs p-land)
+              (ManifoldGeoState.set-nrm! gs nl)
+              (ManifoldGeoState.set-tan! gs (safe-norm3 &v-tan &fb))
+              (ManifoldGeoState.set-vel! gs v-next)
+              (ManifoldGeoState.set-air! gs false)
+              false))
+          (do
+            (ManifoldGeoState.set-pos! gs p-next)
+            (ManifoldGeoState.set-vel! gs v-next)
+            false)))
+      (let [pos0   (ManifoldGeoState.pos gs)
+            tan0   (ManifoldGeoState.tan gs)
+            nrm0   (ManifoldGeoState.nrm gs)
+            p-look (Vector3.add pos0 &(Vector3.mul tan0 ds))
+            d-look (~sdf-fn &p-look)]
+        (if (< d-look (- surf-off 0.04))
+          (let [n-wall (sdf-normal sdf-fn &p-look)
+                t-fold (parallel-transport-tan tan0 nrm0 &n-wall)
+                p-step (Vector3.add pos0 &(Vector3.mul &t-fold ds))
+                dc2    (~sdf-fn &p-step)
+                nn2    (sdf-normal sdf-fn &p-step)
+                p-proj (Vector3.add &p-step &(Vector3.mul &nn2 (- surf-off dc2)))
+                t-fin  (parallel-transport-tan &t-fold &n-wall &nn2)]
+            (do
+              (ManifoldGeoState.set-pos! gs p-proj)
+              (ManifoldGeoState.set-tan! gs t-fin)
+              (ManifoldGeoState.set-nrm! gs nn2)
+              true))
+          (let [p-step (Vector3.add pos0 &(Vector3.mul tan0 ds))
+                d-cur  (~sdf-fn &p-step)]
+            (if (and allow-cling (< d-cur (+ surf-off 0.72)))
+              (let [nn1    (sdf-normal sdf-fn &p-step)
+                    p-p1   (Vector3.add &p-step &(Vector3.mul &nn1 (- surf-off d-cur)))
+                    dc2    (~sdf-fn &p-p1)
+                    nn2    (sdf-normal sdf-fn &p-p1)
+                    p-p2   (Vector3.add &p-p1 &(Vector3.mul &nn2 (- surf-off dc2)))
+                    t-wrap (parallel-transport-tan tan0 nrm0 &nn2)]
+                (do
+                  (ManifoldGeoState.set-pos! gs p-p2)
+                  (ManifoldGeoState.set-tan! gs t-wrap)
+                  (ManifoldGeoState.set-nrm! gs nn2)
+                  false))
+              (if (> d-cur (+ surf-off 0.04))
+                (let [p-drop (Vector3.init @(Vector3.x &p-step)
+                                           (- @(Vector3.y &p-step) (* 6.8 dt-sub))
+                                           @(Vector3.z &p-step))
+                      d-land (~sdf-fn &p-drop)]
+                  (if (< d-land surf-off)
+                    (let [nl    (sdf-normal sdf-fn &p-drop)
+                          p-lnd (Vector3.add &p-drop &(Vector3.mul &nl (- surf-off d-land)))
+                          fb    (tangent-fallback &nl)
+                          t-lnd (Vector3.sub tan0 &(Vector3.mul &nl (Vector3.dot tan0 &nl)))]
+                      (do
+                        (ManifoldGeoState.set-pos! gs p-lnd)
+                        (ManifoldGeoState.set-nrm! gs nl)
+                        (ManifoldGeoState.set-tan! gs (safe-norm3 &t-lnd &fb))
+                        false))
+                    (do
+                      (ManifoldGeoState.set-pos! gs p-drop)
+                      false)))
+                (do
+                  (ManifoldGeoState.set-pos! gs p-step)
+                  false))))))))
+
+  ;; Plans an `SO(3)` surface-manifold trajectory from `start-pos` toward `goal-pos` over `sdf-fn`!
+  (defn plan! [mppi sdf-fn start-pos fwd-hint goal-pos allow-cling seed]
+    (let [nr       @(ManifoldMppi.n-rays mppi)
+          hz       @(ManifoldMppi.horizon mppi)
+          dt-c     @(ManifoldMppi.dt mppi)
+          dt-sub   (* dt-c 0.5)
+          sd0      @(ManifoldMppi.surf-offset mppi)
+          spd0     @(ManifoldMppi.base-speed mppi)
+          grav     @(ManifoldMppi.gravity mppi)
+          r-bas    @(ManifoldMppi.r-basin mppi)
+          tau      @(ManifoldMppi.temp mppi)
+          ;; Project start-pos onto `sdf(p) == surf_offset`
+          n-init   (sdf-normal sdf-fn start-pos)
+          d-init   (~sdf-fn start-pos)
+          pos0     (if (< d-init (* sd0 6.0))
+                     (Vector3.add start-pos &(Vector3.mul &n-init (- sd0 d-init)))
+                     @start-pos)
+          n0       (sdf-normal sdf-fn &pos0)
+          fb0      (tangent-fallback &n0)
+          f-proj   (Vector3.sub fwd-hint &(Vector3.mul &n0 (Vector3.dot fwd-hint &n0)))
+          e1       (safe-norm3 &f-proj &fb0)
+          e2-raw   (Vector3.cross &n0 &e1)
+          e2       (safe-norm3 &e2-raw &fb0)
+          to-g0    (Vector3.sub goal-pos &pos0)
+          gt-raw   (Vector3.sub &to-g0 &(Vector3.mul &n0 (Vector3.dot &to-g0 &n0)))
+          gt-dir   (safe-norm3 &gt-raw &e1)
+          goal-ang (Double.atan2 (Vector3.dot &gt-dir &e2) (Vector3.dot &gt-dir &e1))
+          has-p    @(ManifoldMppi.has-prev mppi)
+          p-nrm    (ManifoldMppi.prev-normal mppi)
+          p-tan    (ManifoldMppi.prev-tan mppi)
+          same-pln (and has-p (> (Vector3.dot p-nrm &n0) 0.55))
+          pt-raw   (Vector3.sub p-tan &(Vector3.mul &n0 (Vector3.dot p-tan &n0)))
+          pt-dir   (safe-norm3 &pt-raw &gt-dir)
+          prev-ang (if same-pln
+                     (Double.atan2 (Vector3.dot &pt-dir &e2) (Vector3.dot &pt-dir &e1))
+                     goal-ang)
+          p-act    (ManifoldMppi.prev-act mppi)
+          n-comp   (Int.clamp 8 (- nr 8) 32)
+          comp-end (+ 16 n-comp)
+          carrots  (Array.replicate nr &(Vector3.init 0.0 0.0 0.0))
+          acts     (Array.allocate nr)
+          rews     (Array.replicate nr &0.0)
+          jumps    (Array.replicate nr &false)
+          car-step (Int.clamp 3 (- hz 2) (/ hz 4))
+          d0-goal  (Vector3.mag &(Vector3.sub goal-pos &pos0))]
+      (do
+        ;; 1. Parallel ray rollouts across `0 .. nr - 1`
+        (for [tid 0 nr]
+          (let [sd-t    (+ (* seed 747796405) (* tid 99194853))
+                is-comp (and (>= tid 16) (< tid comp-end))
+                is-pk   (and @(ManifoldMppi.allow-jumps mppi) (>= tid (- nr 8)))
+                ang-raw (if (= tid 0)
+                          prev-ang
+                          (if (< tid 16)
+                            (+ prev-ang (* (nn-pcg-sym sd-t) 0.32))
+                            (if is-comp
+                              ;; Symmetric 32-ray 360-deg tangent compass fan (+0.5 bin offset for exact L/R symmetry!)
+                              (+ goal-ang (* (+ (Double.from-int (- tid 16)) 0.5)
+                                             (/ (* 2.0 NnTorus.pi-val) (Double.from-int n-comp))))
+                              (if is-pk
+                                (+ goal-ang (* (Double.from-int (- tid (- nr 4))) 0.22))
+                                (+ goal-ang (* (nn-pcg-sym sd-t) 2.5))))))
+                ang0    (NnTorus.wrap-angle ang-raw)
+                turn1   (if (= tid 0)
+                          @(Array.unsafe-nth p-act 1)
+                          (if (< tid 16)
+                            (NnAct.clamp-val (+ @(Array.unsafe-nth p-act 1) (* (nn-pcg-sym (+ sd-t 1)) 0.42)) -2.4 2.4)
+                            (if is-comp
+                              0.0
+                              (* (nn-pcg-sym (+ sd-t 1)) 1.8))))
+                turn2   (if (= tid 0)
+                          @(Array.unsafe-nth p-act 2)
+                          (if (< tid 16)
+                            (NnAct.clamp-val (+ @(Array.unsafe-nth p-act 2) (* (nn-pcg-sym (+ sd-t 2)) 0.42)) -2.4 2.4)
+                            (if is-comp
+                              0.0
+                              (* (nn-pcg-sym (+ sd-t 2)) 1.6))))
+                spd-k   (if (= tid 0)
+                          @(Array.unsafe-nth p-act 3)
+                          spd0)
+                t0-raw  (Vector3.add &(Vector3.mul &e1 (Double.cos ang0))
+                                     &(Vector3.mul &e2 (Double.sin ang0)))
+                gs      (ManifoldGeoState.init
+                          (Vector3.copy &pos0)
+                          (safe-norm3 &t0-raw &e1)
+                          (Vector3.copy &n0)
+                          (Vector3.init 0.0 0.0 0.0)
+                          false)
+                did-pk  false
+                carrot  (Vector3.copy &pos0)
+                crease  999
+                tot-ret (+ (* -0.25 (- 1.0 (Double.cos (- ang0 goal-ang))))
+                           (if (and has-p (< tid 16)) 0.12 0.0))
+                gam-k   1.0
+                d-prev  d0-goal]
+            (do
+              (Array.aset-uninitialized! &acts tid [ang0 turn1 turn2 spd-k])
+
+              (for [st 0 hz]
+                (do
+                  ;; Optional ballistic parkour launch when gap/elevation calls for flight
+                  (when (and is-pk (and (= st 0) (> d0-goal 1.8)))
+                    (let [p-cur  (ManifoldGeoState.pos &gs)
+                          t-cur  (ManifoldGeoState.tan &gs)
+                          n-cur  (ManifoldGeoState.nrm &gs)
+                          to-pr  (safe-norm3 &(Vector3.sub goal-pos p-cur) t-cur)
+                          mid-p  (Vector3.mul &(Vector3.add p-cur goal-pos) 0.5)
+                          clear  (> (~sdf-fn &mid-p) (+ sd0 0.15))
+                          need-a (or (> (- @(Vector3.y goal-pos) @(Vector3.y p-cur)) 1.2)
+                                     (> (~sdf-fn &(Vector3.add p-cur &(Vector3.mul t-cur 1.2))) (+ sd0 0.45)))]
+                      (when (and clear need-a)
+                        (let [launch-raw (Vector3.add &(Vector3.mul &to-pr 0.78)
+                                                      &(Vector3.mul n-cur 0.62))
+                              launch-dir (safe-norm3 &launch-raw &to-pr)]
+                          (do
+                            (ManifoldGeoState.set-vel! &gs (Vector3.mul &launch-dir (* spd-k 1.95)))
+                            (ManifoldGeoState.set-air! &gs true)
+                            (set! did-pk true)
+                            (set! tot-ret (- tot-ret 0.18)))))))
+
+                  ;; Re-orthonormalize tangent frame & steer along surface manifold
+                  (let [p-cur  (ManifoldGeoState.pos &gs)
+                        t-cur  (ManifoldGeoState.tan &gs)
+                        n-cur  (ManifoldGeoState.nrm &gs)
+                        fb-s   (tangent-fallback n-cur)
+                        t-prj  (Vector3.sub t-cur &(Vector3.mul n-cur (Vector3.dot t-cur n-cur)))
+                        t-unit (safe-norm3 &t-prj &fb-s)
+                        bt-raw (Vector3.cross n-cur &t-unit)
+                        bitan  (safe-norm3 &bt-raw &fb-s)
+                        tr-b   (if (and (>= st 5) (< st 14)) turn1 (if (>= st 14) turn2 0.0))
+                        tr-g   (if (and is-comp (>= st 5))
+                                 (let [tg3   (Vector3.sub goal-pos p-cur)
+                                       gt-s  (Vector3.sub &tg3 &(Vector3.mul n-cur (Vector3.dot &tg3 n-cur)))
+                                       g-aim (safe-norm3 &gt-s &t-unit)]
+                                   (NnAct.clamp-val (* (Vector3.dot &g-aim &bitan) 3.8) -2.8 2.8))
+                                 0.0)
+                        dth    (* (+ tr-b tr-g) dt-c)
+                        t-rot  (Vector3.add &(Vector3.mul &t-unit (Double.cos dth))
+                                            &(Vector3.mul &bitan  (Double.sin dth)))]
+                    (ManifoldGeoState.set-tan! &gs (safe-norm3 &t-rot &t-unit)))
+
+                  ;; 2 substeps of SO(3) geodesic parallel transport (or ballistic flight)
+                  ;; Smooth arrival braking (`shaders_cortex.carp` L1115) prevents constant-speed rays
+                  ;; from overshooting stationary goals and wasting path length!
+                  (let [d-rem  (Vector3.mag &(Vector3.sub goal-pos (ManifoldGeoState.pos &gs)))
+                        spd-ef (* spd-k (NnAct.smoothstep-val 0.04 1.45 d-rem))
+                        ds-sub (* spd-ef dt-sub)]
+                    (for [sub 0 2]
+                      (let [cr (geodesic-substep! sdf-fn sd0 grav ds-sub dt-sub allow-cling &gs)]
+                        (when (and cr (= crease 999))
+                          (set! crease st)))))
+
+                  ;; Evaluate step reward: goal progress - distance - obstacle/wrong-plane penalty
+                  (let [p-cur    (ManifoldGeoState.pos &gs)
+                        n-cur    (ManifoldGeoState.nrm &gs)
+                        d-cur    (Vector3.mag &(Vector3.sub goal-pos p-cur))
+                        d-sdf    (~sdf-fn p-cur)
+                        pen-rock (if (< d-sdf (* sd0 0.45)) (* (- (* sd0 0.45) d-sdf) 12.0) 0.0)
+                        dy-over  (- @(Vector3.y p-cur) (+ @(Vector3.y goal-pos) 0.55))
+                        pen-high (if (and (> dy-over 0.0) (< @(Vector3.y n-cur) 0.65))
+                                   (* dy-over 1.85)
+                                   0.0)
+                        prog     (* (- d-prev d-cur) 1.65)
+                        step-r   (- (- prog (* d-cur 0.22)) (+ pen-rock pen-high))]
+                    (do
+                      (set! tot-ret (+ tot-ret (* gam-k step-r)))
+                      (set! gam-k (* gam-k 0.96))
+                      (set! d-prev d-cur)))
+
+                  (when (= st car-step)
+                    (set! carrot (Vector3.copy (ManifoldGeoState.pos &gs))))))
+
+              ;; Terminal proximity bonus
+              (let [d-end (Vector3.mag &(Vector3.sub goal-pos (ManifoldGeoState.pos &gs)))]
+                (set! tot-ret (- tot-ret (* 2.85 d-end))))
+
+              (Array.aset! &rews tid tot-ret)
+              (Array.aset! &carrots tid carrot)
+              (Array.aset! &jumps tid did-pk))))
+
+        ;; 2. Global Winner + Commitment Hysteresis (`shaders_cortex.carp` L1264-1280)
+        (let [max-r  -1000000000.0
+              best-t 0]
+          (do
+            (for [i 0 nr]
+              (when (> @(Array.unsafe-nth &rews i) max-r)
+                (do
+                  (set! max-r @(Array.unsafe-nth &rews i))
+                  (set! best-t i))))
+
+            (let [c-best0 (Array.unsafe-nth &carrots best-t)
+                  c-ray0  (Array.unsafe-nth &carrots 0)
+                  sep0    (Vector3.mag &(Vector3.sub c-best0 c-ray0))
+                  r0      @(Array.unsafe-nth &rews 0)]
+              (when (and same-pln
+                         (and (> sep0 r-bas)
+                              (< max-r (+ r0 @(ManifoldMppi.hysteresis-margin mppi)))))
+                (do
+                  (set! best-t 0)
+                  (set! max-r r0))))
+
+            ;; 3. Homotopy-Cluster Softmax (`distance(car[i], car[best]) < R_basin`)
+            ;;    vs Unclustered Naive Global Softmax!
+            (let [best-car    @(Array.unsafe-nth &carrots best-t)
+                  w-clus-sum  0.0
+                  clus-blend  (Vector3.init 0.0 0.0 0.0)
+                  w-naiv-sum  0.0
+                  naiv-blend  (Vector3.init 0.0 0.0 0.0)]
+              (do
+                (for [i 0 nr]
+                  (let [ci (Array.unsafe-nth &carrots i)
+                        ri @(Array.unsafe-nth &rews i)
+                        wi (Double.exp (NnAct.clamp-val (/ (- ri max-r) tau) -18.0 0.0))]
+                    (do
+                      (set! w-naiv-sum (+ w-naiv-sum wi))
+                      (set! naiv-blend (Vector3.add &naiv-blend &(Vector3.mul ci wi)))
+                      (when (< (Vector3.mag &(Vector3.sub ci &best-car)) r-bas)
+                        (do
+                          (set! w-clus-sum (+ w-clus-sum wi))
+                          (set! clus-blend (Vector3.add &clus-blend &(Vector3.mul ci wi))))))))
+
+                (let [raw-win   (if (> w-clus-sum 0.000001)
+                                  (Vector3.mul &clus-blend (/ 1.0 w-clus-sum))
+                                  (Vector3.copy &best-car))
+                      naive-win (if (> w-naiv-sum 0.000001)
+                                  (Vector3.mul &naiv-blend (/ 1.0 w-naiv-sum))
+                                  (Vector3.copy &best-car))
+                      ;; Project Homotopy-Cluster waypoint cleanly onto `sdf(p) >= surf_offset` manifold!
+                      dc-w      (~sdf-fn &raw-win)
+                      win-car   (if (< dc-w (- sd0 0.02))
+                                  (let [nw (sdf-normal sdf-fn &raw-win)]
+                                    (Vector3.add &raw-win &(Vector3.mul &nw (- sd0 dc-w))))
+                                  raw-win)
+                      win-act   (Array.copy (Array.unsafe-nth &acts best-t))
+                      win-ang   @(Array.unsafe-nth &win-act 0)
+                      tw-raw    (Vector3.add &(Vector3.mul &e1 (Double.cos win-ang))
+                                             &(Vector3.mul &e2 (Double.sin win-ang)))
+                      win-tw    (safe-norm3 &tw-raw &e1)]
+                  (do
+                    (ManifoldMppi.set-prev-act! mppi win-act)
+                    (ManifoldMppi.set-prev-tan! mppi (Vector3.copy &win-tw))
+                    (ManifoldMppi.set-prev-normal! mppi (Vector3.copy &n0))
+                    (ManifoldMppi.set-prev-waypoint! mppi (Vector3.copy &win-car))
+                    (ManifoldMppi.set-has-prev! mppi true)
+                    (ManifoldPlan.init
+                      win-car
+                      naive-win
+                      win-tw
+                      n0
+                      max-r
+                      @(Array.unsafe-nth &jumps best-t)))))))))))
+)

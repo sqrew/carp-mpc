@@ -1,0 +1,179 @@
+;; =============================================================================
+;; carp-mpc / mpc_spline.carp
+;; `K`-Knot `C^1` Smoothstep Control Splines, AR(1) Temporally Correlated
+;; Exploration Noise, and Product-Space Perturbation (`MpcCandidate`, `MpcSpline`):
+;;   Product Space: Euclidean `[-1, 1]^M` x Torus `(S^1)^G` x Co-Design `[lo, hi]^C`
+;; =============================================================================
+
+(load-once "../carp-rl/carp-rl.carp")
+
+(deftype MpcCandidate [
+  n-knots      Int
+  motor-dim    Int
+  torus-dim    Int
+  codesign-dim Int
+  torus-scale  Double
+  knots        (Array Double) ;; n-knots * motor-dim (flat row-major: knot k, motor m)
+  torus        (Array Double) ;; torus-dim angles on (S^1)^G (wrapped to [-pi/scale, pi/scale])
+  codesign     (Array Double) ;; codesign-dim continuous morphology / co-design parameters
+])
+
+(defmodule MpcSpline
+  (defn new-candidate [n-knots motor-dim torus-dim codesign-dim torus-scale]
+    (let [nk (if (> n-knots 1) n-knots 1)
+          md (if (> motor-dim 0) motor-dim 0)
+          td (if (> torus-dim 0) torus-dim 0)
+          cd (if (> codesign-dim 0) codesign-dim 0)
+          z  0.0]
+      (MpcCandidate.init
+        nk md td cd torus-scale
+        (Array.replicate (* nk md) &z)
+        (Array.replicate td &z)
+        (Array.replicate cd &z))))
+
+  ;; Builds a constant-knot baseline candidate from a System-1 policy output `[motor..., torus...]`
+  ;; and current nominal `codesign` vector.
+  (defn from-policy-action [n-knots motor-dim torus-dim codesign-dim torus-scale policy-act nominal-codesign]
+    (let [cand (new-candidate n-knots motor-dim torus-dim codesign-dim torus-scale)
+          nk   @(MpcCandidate.n-knots &cand)
+          ks   (MpcCandidate.knots &cand)
+          tr   (MpcCandidate.torus &cand)
+          cs   (MpcCandidate.codesign &cand)
+          n-pa (Array.length policy-act)
+          n-cd (Array.length nominal-codesign)]
+      (do
+        (for [k 0 nk]
+          (for [m 0 motor-dim]
+            (let [v (if (< m n-pa) @(Array.unsafe-nth policy-act m) 0.0)]
+              (Array.aset! ks (+ (* k motor-dim) m) (NnAct.clamp-val v -1.0 1.0)))))
+        (for [g 0 torus-dim]
+          (let [idx (+ motor-dim g)
+                v   (if (< idx n-pa) @(Array.unsafe-nth policy-act idx) 0.0)]
+            (Array.aset! tr g (NnTorus.wrap-scaled v torus-scale))))
+        (for [c 0 codesign-dim]
+          (let [v (if (< c n-cd) @(Array.unsafe-nth nominal-codesign c) 0.0)]
+            (Array.aset! cs c v)))
+        cand)))
+
+  (defn get-knot [cand k m]
+    @(Array.unsafe-nth (MpcCandidate.knots cand) (+ (* k @(MpcCandidate.motor-dim cand)) m)))
+
+  (defn set-knot! [cand k m val]
+    (Array.aset! (MpcCandidate.knots cand) (+ (* k @(MpcCandidate.motor-dim cand)) m) val))
+
+  ;; Evaluates `K`-knot `C^1`-continuous smoothstep motor spline at normalized time `u in [0, 1]`
+  ;; into `out-motor` (length `motor-dim`).
+  (defn eval-motor-at! [cand u out-motor]
+    (let [nk @(MpcCandidate.n-knots cand)
+          md @(MpcCandidate.motor-dim cand)
+          ks (MpcCandidate.knots cand)]
+      (if (<= nk 1)
+        (for [m 0 md]
+          (Array.aset! out-motor m @(Array.unsafe-nth ks m)))
+        (let [uc   (NnAct.clamp-val u 0.0 1.0)
+              span (* uc (Double.from-int (- nk 1)))
+              k0-r (Double.to-int (Double.floor span))
+              k0   (Int.clamp 0 (- nk 2) k0-r)
+              k1   (+ k0 1)
+              t    (NnAct.clamp-val (- span (Double.from-int k0)) 0.0 1.0)
+              su   (* (* t t) (- 3.0 (* 2.0 t)))
+              off0 (* k0 md)
+              off1 (* k1 md)]
+          (for [m 0 md]
+            (let [v0 @(Array.unsafe-nth ks (+ off0 m))
+                  v1 @(Array.unsafe-nth ks (+ off1 m))]
+              (Array.aset! out-motor m (NnAct.mix-val v0 v1 su))))))))
+
+  (defn eval-motor-at [cand u]
+    (let [md  @(MpcCandidate.motor-dim cand)
+          z   0.0
+          out (Array.replicate md &z)]
+      (do
+        (eval-motor-at! cand u &out)
+        out)))
+
+  ;; Receding-horizon warm-start shift (`shaders_sim.carp` L3065-3070):
+  ;; Slides knot `k` forward toward knot `min(k + 1, K - 1)` by `shift-frac` (e.g. `0.24`).
+  (defn shift-forward! [cand shift-frac]
+    (let [nk @(MpcCandidate.n-knots cand)
+          md @(MpcCandidate.motor-dim cand)
+          ks (MpcCandidate.knots cand)]
+      (when (> nk 1)
+        (for [k 0 (- nk 1)]
+          (let [off0 (* k md)
+                off1 (* (+ k 1) md)]
+            (for [m 0 md]
+              (let [v0 @(Array.unsafe-nth ks (+ off0 m))
+                    v1 @(Array.unsafe-nth ks (+ off1 m))]
+                (Array.aset! ks (+ off0 m) (NnAct.mix-val v0 v1 shift-frac)))))))))
+
+  ;; Blends two `MpcCandidate`s on the product manifold `[-1,1]^M x (S^1)^G x R^C`
+  ;; using linear interpolation on Euclidean/co-design dims and geodesic `circ-lerp` on Torus dims!
+  (defn blend-candidates [a b t]
+    (let [nk  @(MpcCandidate.n-knots a)
+          md  @(MpcCandidate.motor-dim a)
+          td  @(MpcCandidate.torus-dim a)
+          cd  @(MpcCandidate.codesign-dim a)
+          tsc @(MpcCandidate.torus-scale a)
+          out (new-candidate nk md td cd tsc)
+          ka  (MpcCandidate.knots a)
+          kb  (MpcCandidate.knots b)
+          ko  (MpcCandidate.knots &out)
+          ta  (MpcCandidate.torus a)
+          tb  (MpcCandidate.torus b)
+          to  (MpcCandidate.torus &out)
+          ca  (MpcCandidate.codesign a)
+          cb  (MpcCandidate.codesign b)
+          co  (MpcCandidate.codesign &out)]
+      (do
+        (for [i 0 (* nk md)]
+          (Array.aset! ko i (NnAct.mix-val @(Array.unsafe-nth ka i) @(Array.unsafe-nth kb i) t)))
+        (for [g 0 td]
+          (Array.aset! to g (NnTorus.circ-lerp-scaled @(Array.unsafe-nth ta g) @(Array.unsafe-nth tb g) t tsc)))
+        (for [c 0 cd]
+          (Array.aset! co c (NnAct.mix-val @(Array.unsafe-nth ca c) @(Array.unsafe-nth cb c) t)))
+        out)))
+
+  ;; Perturbs `base-cand` across the product manifold with AR(1) temporally correlated noise
+  ;; across spline knots `0 .. K-1`, wrapped circular noise on `(S^1)^G`, and bounded co-design noise!
+  (defn sample-perturbed! [base-cand sigma-motor band-scale ar1-corr torus-sigma codesign-sigma cd-lo cd-hi seed out-cand]
+    (let [nk  @(MpcCandidate.n-knots base-cand)
+          md  @(MpcCandidate.motor-dim base-cand)
+          td  @(MpcCandidate.torus-dim base-cand)
+          cd  @(MpcCandidate.codesign-dim base-cand)
+          tsc @(MpcCandidate.torus-scale base-cand)
+          kb  (MpcCandidate.knots base-cand)
+          ko  (MpcCandidate.knots out-cand)
+          tb  (MpcCandidate.torus base-cand)
+          to  (MpcCandidate.torus out-cand)
+          cb  (MpcCandidate.codesign base-cand)
+          co  (MpcCandidate.codesign out-cand)]
+      (do
+        ;; 1. AR(1) correlated spline knot noise: eta_k = ar1_corr * eta_{k-1} + rand_sym * sig_m
+        (for [m 0 md]
+          (let [sig-m (NnAct.clamp-val (* @(Array.unsafe-nth sigma-motor m) band-scale) 0.03 0.95)
+                eta   0.0]
+            (for [k 0 nk]
+              (let [sd   (+ (* seed 747796405) (+ (* m 83492791) (* k 19349663)))
+                    eps  (* (nn-pcg-sym sd) sig-m)
+                    n-k  (if (= k 0) eps (+ (* eta ar1-corr) eps))
+                    idx  (+ (* k md) m)
+                    v-b  @(Array.unsafe-nth kb idx)]
+                (do
+                  (set! eta n-k)
+                  (Array.aset! ko idx (NnAct.clamp-val (+ v-b n-k) -1.0 1.0)))))))
+
+        ;; 2. Torus (S^1)^G perturbation
+        (for [g 0 td]
+          (let [sd  (+ (* (+ seed 17) 277803737) (* g 73856093))
+                dg  (* (nn-pcg-sym sd) (* torus-sigma band-scale))
+                v-b @(Array.unsafe-nth tb g)]
+            (Array.aset! to g (NnTorus.wrap-scaled (+ v-b dg) tsc))))
+
+        ;; 3. Co-design perturbation
+        (for [c 0 cd]
+          (let [sd  (+ (* (+ seed 41) 39916801) (* c 19349663))
+                dc  (* (nn-pcg-sym sd) (* codesign-sigma band-scale))
+                v-b @(Array.unsafe-nth cb c)]
+            (Array.aset! co c (NnAct.clamp-val (+ v-b dc) cd-lo cd-hi)))))))
+)

@@ -1,0 +1,14 @@
+;; =============================================================================
+;; carp-mpc / carp-mpc.carp
+;; Umbrella Module for `carp-mpc` (loads `../carp-rl/carp-rl.carp`):
+;;   1. `mpc_spline.carp`    — `K`-Knot `C^1` Smoothstep Splines & AR(1) Product Perturbation
+;;   2. `icem_dial.carp`     — `DIAL-MPC` / `iCEM` Elite Annealing, Fréchet Torus & Pool Reduction
+;;   3. `manifold_mppi.carp` — `SO(3)` Geodesic SDF Surface-Manifold MPPI & Homotopy-Cluster Softmax
+;;   4. `mpc_wgsl.carp`      — Composable Dawn/Tint-Strict WGSL Rollout & Reduction Kernels
+;; =============================================================================
+
+(load-once "../carp-rl/carp-rl.carp")
+(load-once "mpc_spline.carp")
+(load-once "icem_dial.carp")
+(load-once "manifold_mppi.carp")
+(load-once "mpc_wgsl.carp")

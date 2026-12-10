@@ -1,0 +1,483 @@
+;; =============================================================================
+;; carp-mpc / icem_dial.carp
+;; Sampling-Based `DIAL-MPC` / `iCEM` Trajectory & Co-Design Optimizer (`DialMpc`):
+;;   - Slot-0 nominal System-1 policy baseline (`r-nominal` for exact AWAC advantage!)
+;;   - Slot-1 warm-started elite mean + Slot-2 uncorrupted Top-1 champion survivor
+;;   - Exact Top-`E` elite selection + softmax weighting
+;;   - Fréchet circular mean on `(S^1)^G` torus gait/phase dimensions
+;;   - Online DIAL-MPC elite-variance covariance annealing + TD-surprise `sigma`-widening
+;;   - Multi-batch / multi-workgroup pooled reduction (`reduce-pools!`)!
+;; =============================================================================
+
+(load-once "mpc_spline.carp")
+
+(deftype DialBatchSummary [
+  opt-cand     MpcCandidate
+  champ-cand   MpcCandidate
+  var-k0       (Array Double)
+  r-max        Double
+  r-elite-mean Double
+  r-nominal    Double
+  valid        Bool
+])
+
+(deftype DialMpc [
+  n-samples      Int
+  n-elites       Int
+  n-pools        Int
+  n-knots        Int
+  motor-dim      Int
+  torus-dim      Int
+  codesign-dim   Int
+  torus-scale    Double
+  horizon        Int
+  temp           Double
+  ar1-corr       Double
+  sigma-min      Double
+  sigma-max      Double
+  torus-sigma    Double
+  codesign-sigma Double
+  codesign-lo    Double
+  codesign-hi    Double
+  shift-frac     Double
+  sigma          (Array Double)
+  elite-mean     MpcCandidate
+  champion       MpcCandidate
+  has-warm       Bool
+  last-r-max     Double
+  last-r-elite   Double
+  last-r-nominal Double
+  last-advantage Double
+])
+
+(defmodule DialMpc
+  (defn new [n-samples n-elites n-pools n-knots motor-dim torus-dim codesign-dim torus-scale horizon]
+    (let [ns  (if (>= n-samples 4) n-samples 16)
+          ne  (Int.clamp 2 ns n-elites)
+          np  (if (>= n-pools 1) n-pools 1)
+          sig 0.48
+          em  (MpcSpline.new-candidate n-knots motor-dim torus-dim codesign-dim torus-scale)
+          ch  (MpcSpline.new-candidate n-knots motor-dim torus-dim codesign-dim torus-scale)]
+      (DialMpc.init
+        ns ne np n-knots motor-dim torus-dim codesign-dim torus-scale horizon
+        0.35 0.48 0.06 0.76 0.28 0.16 -1.0 1.0 0.24
+        (Array.replicate motor-dim &sig)
+        em ch false
+        0.0 0.0 0.0 0.0)))
+
+  (defn mean-sigma [mpc]
+    (let [md  @(DialMpc.motor-dim mpc)
+          sig (DialMpc.sigma mpc)
+          acc 0.0]
+      (if (<= md 0)
+        0.0
+        (do
+          (for [m 0 md]
+            (set! acc (+ acc @(Array.unsafe-nth sig m))))
+          (/ acc (Double.from-int md))))))
+
+  ;; Evaluates one parallel batch of `n-samples` candidates (`pool-id in 0 .. n-pools - 1`)
+  ;; against `eval-cand-fn : (Fn [(Ref MpcCandidate)] Double)` and reduces Top-`E` elites!
+  (defn plan-pool-batch [mpc pool-id nominal-cand eval-cand-fn seed]
+    (let [ns       @(DialMpc.n-samples mpc)
+          ne       @(DialMpc.n-elites mpc)
+          np       @(DialMpc.n-pools mpc)
+          nk       @(DialMpc.n-knots mpc)
+          md       @(DialMpc.motor-dim mpc)
+          td       @(DialMpc.torus-dim mpc)
+          cd       @(DialMpc.codesign-dim mpc)
+          tsc      @(DialMpc.torus-scale mpc)
+          has-w    @(DialMpc.has-warm mpc)
+          base-c   (if has-w
+                     (MpcSpline.blend-candidates nominal-cand (DialMpc.elite-mean mpc) 0.58)
+                     (MpcSpline.blend-candidates nominal-cand nominal-cand 0.0))
+          sub-sc   (if (> np 1) (+ 0.58 (* 0.16 (Double.from-int pool-id))) 1.0)
+          cands    (Array.allocate ns)
+          rews     (Array.replicate ns &0.0)
+          picked   (Array.replicate ns &false)
+          el-idx   (Array.replicate ne &0)
+          r-max    -1000000000.0
+          best-k   0
+          el-sum   0.0]
+      (do
+        ;; 1. Populate & evaluate all `ns` candidates in this pool
+        (for [k 0 ns]
+          (let [cand (if (and (= pool-id 0) (= k 0))
+                       ;; Slot 0: Exact nominal System-1 policy baseline!
+                       (MpcSpline.blend-candidates nominal-cand nominal-cand 0.0)
+                       (if (and (= pool-id 0) (and (= k 1) has-w))
+                         ;; Slot 1: Uncorrupted warm-started previous elite mean
+                         (MpcSpline.blend-candidates (DialMpc.elite-mean mpc) (DialMpc.elite-mean mpc) 0.0)
+                         (if (and (= pool-id 0) (and (= k 2) has-w))
+                           ;; Slot 2: Uncorrupted Top-1 iCEM Champion Survivor!
+                           (MpcSpline.blend-candidates (DialMpc.champion mpc) (DialMpc.champion mpc) 0.0)
+                           (let [tmp    (MpcSpline.new-candidate nk md td cd tsc)
+                                 band-k (* (if (= (Int.mod k 2) 1) 1.32 0.76) sub-sc)
+                                 sd-k   (+ seed (+ (* pool-id 99194853) (* k 26544357)))]
+                             (do
+                               (MpcSpline.sample-perturbed!
+                                 &base-c (DialMpc.sigma mpc) band-k @(DialMpc.ar1-corr mpc)
+                                 @(DialMpc.torus-sigma mpc) @(DialMpc.codesign-sigma mpc)
+                                 @(DialMpc.codesign-lo mpc) @(DialMpc.codesign-hi mpc)
+                                 sd-k &tmp)
+                               tmp)))))
+                rk   (~eval-cand-fn &cand)]
+            (do
+              (Array.aset-uninitialized! &cands k cand)
+              (Array.aset! &rews k rk))))
+
+        ;; 2. Exact Top-`E` elite selection without replacement
+        (for [rank 0 ne]
+          (let [rk-best -1000000000.0
+                ik-best 0]
+            (do
+              (for [k 0 ns]
+                (when (and (not @(Array.unsafe-nth &picked k))
+                           (> @(Array.unsafe-nth &rews k) rk-best))
+                  (do
+                    (set! rk-best @(Array.unsafe-nth &rews k))
+                    (set! ik-best k))))
+              (Array.aset! &picked ik-best true)
+              (Array.aset! &el-idx rank ik-best)
+              (set! el-sum (+ el-sum rk-best))
+              (when (= rank 0)
+                (do
+                  (set! r-max rk-best)
+                  (set! best-k ik-best))))))
+
+        ;; 3. Softmax weighted elite mean (Euclidean knots + Fréchet circular mean on Torus + Co-design)
+        (let [el-temp   (let [t (* @(DialMpc.temp mpc) 0.65)] (if (> t 0.05) t 0.05))
+              opt-c     (MpcSpline.new-candidate nk md td cd tsc)
+              el-wts    (Array.replicate ne &0.0)
+              el-torus  (Array.replicate (* ne (if (> td 0) td 1)) &0.0)
+              w-sum     0.0
+              opt-ks    (MpcCandidate.knots &opt-c)
+              opt-cs    (MpcCandidate.codesign &opt-c)
+              var-k0    (Array.replicate md &0.0)]
+          (do
+            (for [rank 0 ne]
+              (let [ki  @(Array.unsafe-nth &el-idx rank)
+                    ri  @(Array.unsafe-nth &rews ki)
+                    we  (Double.exp (NnAct.clamp-val (/ (- ri r-max) el-temp) -16.0 0.0))
+                    ci  (Array.unsafe-nth &cands ki)
+                    cks (MpcCandidate.knots ci)
+                    ctr (MpcCandidate.torus ci)
+                    ccs (MpcCandidate.codesign ci)]
+                (do
+                  (Array.aset! &el-wts rank we)
+                  (set! w-sum (+ w-sum we))
+                  (for [j 0 (* nk md)]
+                    (Array.aset! opt-ks j (+ @(Array.unsafe-nth opt-ks j) (* @(Array.unsafe-nth cks j) we))))
+                  (for [g 0 td]
+                    (Array.aset! &el-torus (+ (* rank td) g) @(Array.unsafe-nth ctr g)))
+                  (for [c 0 cd]
+                    (Array.aset! opt-cs c (+ @(Array.unsafe-nth opt-cs c) (* @(Array.unsafe-nth ccs c) we)))))))
+
+            (let [inv-w (/ 1.0 (if (> w-sum 0.000001) w-sum 0.000001))]
+              (do
+                (for [j 0 (* nk md)]
+                  (Array.aset! opt-ks j (* @(Array.unsafe-nth opt-ks j) inv-w)))
+                (for [c 0 cd]
+                  (Array.aset! opt-cs c (* @(Array.unsafe-nth opt-cs c) inv-w)))
+                (when (> td 0)
+                  (let [f-mean (NnTorus.frechet-mean-scaled &el-torus &el-wts ne td tsc)
+                        opt-tr (MpcCandidate.torus &opt-c)]
+                    (for [g 0 td]
+                      (Array.aset! opt-tr g @(Array.unsafe-nth &f-mean g)))))
+
+                ;; 4. Compute Top-`E` elite variance on knot 0 for DIAL-MPC covariance annealing!
+                (for [rank 0 ne]
+                  (let [ki  @(Array.unsafe-nth &el-idx rank)
+                        wm  (* @(Array.unsafe-nth &el-wts rank) inv-w)
+                        cks (MpcCandidate.knots (Array.unsafe-nth &cands ki))]
+                    (for [m 0 md]
+                      (let [dm (- @(Array.unsafe-nth cks m) @(Array.unsafe-nth opt-ks m))]
+                        (Array.aset! &var-k0 m (+ @(Array.unsafe-nth &var-k0 m) (* (* dm dm) wm)))))))))
+
+            (let [champ-copy (MpcSpline.blend-candidates (Array.unsafe-nth &cands best-k)
+                                                         (Array.unsafe-nth &cands best-k) 0.0)
+                  r-nom      @(Array.unsafe-nth &rews 0)]
+              (DialBatchSummary.init
+                opt-c
+                champ-copy
+                var-k0
+                r-max
+                (/ el-sum (Double.from-int ne))
+                r-nom
+                true)))))))
+
+  ;; Reduces `1..P` pooled `DialBatchSummary` packets (`shaders_sim.carp` L3545-3665),
+  ;; anneals `sigma` via pooled elite variance + `td-surprise` widening, updates the
+  ;; warm-started `elite-mean` and uncorrupted `champion`, and returns the execution candidate
+  ;; (blending `70%` Top-`E` elite mean + `30%` Top-1 champion)!
+  (defn reduce-pools! [mpc summaries td-surprise]
+    (let [n-sum   (Array.length summaries)
+          nk      @(DialMpc.n-knots mpc)
+          md      @(DialMpc.motor-dim mpc)
+          td      @(DialMpc.torus-dim mpc)
+          cd      @(DialMpc.codesign-dim mpc)
+          tsc     @(DialMpc.torus-scale mpc)
+          g-rmax  -1000000000.0
+          best-p  0
+          r-nom   0.0
+          best-el -1000000000.0]
+      (do
+        (for [p 0 n-sum]
+          (let [sp (Array.unsafe-nth summaries p)]
+            (when @(DialBatchSummary.valid sp)
+              (do
+                (when (= p 0)
+                  (set! r-nom @(DialBatchSummary.r-nominal sp)))
+                (when (> @(DialBatchSummary.r-max sp) g-rmax)
+                  (do
+                    (set! g-rmax @(DialBatchSummary.r-max sp))
+                    (set! best-p p)))
+                (when (> @(DialBatchSummary.r-elite-mean sp) best-el)
+                  (set! best-el @(DialBatchSummary.r-elite-mean sp)))))))
+
+        (let [el-tp    (let [t (* @(DialMpc.temp mpc) 0.62)] (if (> t 0.05) t 0.05))
+              pool-opt (MpcSpline.new-candidate nk md td cd tsc)
+              p-ks     (MpcCandidate.knots &pool-opt)
+              p-cs     (MpcCandidate.codesign &pool-opt)
+              p-var    (Array.replicate md &0.0)
+              p-wts    (Array.replicate n-sum &0.0)
+              p-tor    (Array.replicate (* n-sum (if (> td 0) td 1)) &0.0)
+              w-tot    0.0]
+          (do
+            (for [p 0 n-sum]
+              (let [sp (Array.unsafe-nth summaries p)]
+                (when @(DialBatchSummary.valid sp)
+                  (let [wp  (Double.exp (NnAct.clamp-val (/ (- @(DialBatchSummary.r-max sp) g-rmax) el-tp) -16.0 0.0))
+                        oc  (DialBatchSummary.opt-cand sp)
+                        oks (MpcCandidate.knots oc)
+                        otr (MpcCandidate.torus oc)
+                        ocs (MpcCandidate.codesign oc)
+                        ovr (DialBatchSummary.var-k0 sp)]
+                    (do
+                      (Array.aset! &p-wts p wp)
+                      (set! w-tot (+ w-tot wp))
+                      (for [j 0 (* nk md)]
+                        (Array.aset! p-ks j (+ @(Array.unsafe-nth p-ks j) (* @(Array.unsafe-nth oks j) wp))))
+                      (for [g 0 td]
+                        (Array.aset! &p-tor (+ (* p td) g) @(Array.unsafe-nth otr g)))
+                      (for [c 0 cd]
+                        (Array.aset! p-cs c (+ @(Array.unsafe-nth p-cs c) (* @(Array.unsafe-nth ocs c) wp))))
+                      (for [m 0 md]
+                        (Array.aset! &p-var m (+ @(Array.unsafe-nth &p-var m) (* @(Array.unsafe-nth ovr m) wp)))))))))
+
+            (let [inv-wt (/ 1.0 (if (> w-tot 0.000001) w-tot 0.000001))]
+              (do
+                (for [j 0 (* nk md)]
+                  (Array.aset! p-ks j (* @(Array.unsafe-nth p-ks j) inv-wt)))
+                (for [c 0 cd]
+                  (Array.aset! p-cs c (* @(Array.unsafe-nth p-cs c) inv-wt)))
+                (for [m 0 md]
+                  (Array.aset! &p-var m (* @(Array.unsafe-nth &p-var m) inv-wt)))
+                (when (> td 0)
+                  (let [fm   (NnTorus.frechet-mean-scaled &p-tor &p-wts n-sum td tsc)
+                        p-tr (MpcCandidate.torus &pool-opt)]
+                    (for [g 0 td]
+                      (Array.aset! p-tr g @(Array.unsafe-nth &fm g)))))))
+
+            ;; DIAL-MPC online covariance annealing + TD-surprise sigma widening!
+            (let [smin     @(DialMpc.sigma-min mpc)
+                  smax     @(DialMpc.sigma-max mpc)
+                  td-boost (* (NnAct.clamp-val td-surprise 0.0 1.5) 0.24)
+                  sig      (DialMpc.sigma mpc)]
+              (for [m 0 md]
+                (let [cur-s @(Array.unsafe-nth sig m)
+                      vm    @(Array.unsafe-nth &p-var m)
+                      tgt-s (NnAct.clamp-val (+ (* (Double.sqrt (+ vm 0.0004)) 1.35) td-boost) smin smax)
+                      nxt-s (NnAct.clamp-val (NnAct.mix-val cur-s tgt-s 0.38) smin smax)]
+                  (Array.aset! sig m nxt-s))))
+
+            ;; Build execution candidate BEFORE receding-horizon knot shift (`mix(opt, champ, 0.30)`)
+            (let [win-champ (DialBatchSummary.champ-cand (Array.unsafe-nth summaries best-p))
+                  exec-cand (MpcSpline.blend-candidates &pool-opt win-champ 0.30)
+                  warm-opt  (MpcSpline.blend-candidates &pool-opt &pool-opt 0.0)
+                  warm-ch   (MpcSpline.blend-candidates win-champ win-champ 0.0)
+                  sh-f      @(DialMpc.shift-frac mpc)]
+              (do
+                (MpcSpline.shift-forward! &warm-opt sh-f)
+                (MpcSpline.shift-forward! &warm-ch  sh-f)
+                (DialMpc.set-elite-mean! mpc warm-opt)
+                (DialMpc.set-champion! mpc warm-ch)
+                (DialMpc.set-has-warm! mpc true)
+                (DialMpc.set-last-r-max! mpc g-rmax)
+                (DialMpc.set-last-r-elite! mpc best-el)
+                (DialMpc.set-last-r-nominal! mpc r-nom)
+                (DialMpc.set-last-advantage! mpc (- best-el r-nom))
+                exec-cand)))))))
+
+  ;; Ergonomic single-call multi-pool DIAL-MPC planner step!
+  (defn plan! [mpc nominal-cand eval-cand-fn td-surprise seed]
+    (let [np   @(DialMpc.n-pools mpc)
+          sums (Array.allocate np)]
+      (do
+        (for [p 0 np]
+          (Array.aset-uninitialized! &sums p
+            (plan-pool-batch mpc p nominal-cand eval-cand-fn seed)))
+        (reduce-pools! mpc &sums td-surprise))))
+
+  ;; Evaluates a spline `MpcCandidate` over `horizon` steps in a `LatentWorldModel` + `TdLambdaCritic`!
+  (defn eval-on-world-model [mpc wm critic z0 cand gamma]
+    (let [H       @(DialMpc.horizon mpc)
+          md      @(DialMpc.motor-dim mpc)
+          ld      @(LatentWorldModel.lat-dim wm)
+          z       0.0
+          z-cur   (Array.replicate ld &z)
+          z-nxt   (Array.replicate ld &z)
+          a-step  (Array.replicate md &z)
+          nz0     (Array.length z0)
+          h-den   (if (> H 1) (Double.from-int (- H 1)) 1.0)
+          ret-acc 0.0
+          gam-k   1.0]
+      (do
+        (for [i 0 ld]
+          (Array.aset! &z-cur i (if (< i nz0) @(Array.unsafe-nth z0 i) 0.0)))
+        (for [st 0 H]
+          (let [u (/ (Double.from-int st) h-den)]
+            (do
+              (MpcSpline.eval-motor-at! cand u &a-step)
+              (LatentWorldModel.step-latent! wm &z-cur &a-step &z-nxt)
+              (let [rh (LatentWorldModel.predict-reward wm &z-nxt &a-step)]
+                (do
+                  (set! ret-acc (+ ret-acc (* gam-k rh)))
+                  (set! gam-k (* gam-k gamma))
+                  (for [i 0 ld]
+                    (Array.aset! &z-cur i @(Array.unsafe-nth &z-nxt i))))))))
+        (+ ret-acc (* gam-k (TdLambdaCritic.eval critic &z-cur))))))
+
+  ;; Closed-loop `DialMpc` planning directly over a `LatentWorldModel` + `TdLambdaCritic`
+  ;; without requiring callers to capture `(Ref ...)` pointers inside a Carp closure!
+  (defn plan-world-model! [mpc wm critic z0 nominal-cand gamma action-reg td-surprise seed]
+    (let [np       @(DialMpc.n-pools mpc)
+          ns       @(DialMpc.n-samples mpc)
+          ne       @(DialMpc.n-elites mpc)
+          nk       @(DialMpc.n-knots mpc)
+          md       @(DialMpc.motor-dim mpc)
+          td       @(DialMpc.torus-dim mpc)
+          cd       @(DialMpc.codesign-dim mpc)
+          tsc      @(DialMpc.torus-scale mpc)
+          has-w    @(DialMpc.has-warm mpc)
+          base-c   (if has-w
+                     (MpcSpline.blend-candidates nominal-cand (DialMpc.elite-mean mpc) 0.58)
+                     (MpcSpline.blend-candidates nominal-cand nominal-cand 0.0))
+          sums     (Array.allocate np)]
+      (do
+        (for [pool-id 0 np]
+          (let [sub-sc (if (> np 1) (+ 0.58 (* 0.16 (Double.from-int pool-id))) 1.0)
+                cands  (Array.allocate ns)
+                rews   (Array.replicate ns &0.0)
+                picked (Array.replicate ns &false)
+                el-idx (Array.replicate ne &0)
+                r-max  -1000000000.0
+                best-k 0
+                el-sum 0.0]
+            (do
+              (for [k 0 ns]
+                (let [cand (if (and (= pool-id 0) (= k 0))
+                             (MpcSpline.blend-candidates nominal-cand nominal-cand 0.0)
+                             (if (and (= pool-id 0) (and (= k 1) has-w))
+                               (MpcSpline.blend-candidates (DialMpc.elite-mean mpc) (DialMpc.elite-mean mpc) 0.0)
+                               (if (and (= pool-id 0) (and (= k 2) has-w))
+                                 (MpcSpline.blend-candidates (DialMpc.champion mpc) (DialMpc.champion mpc) 0.0)
+                                 (let [tmp    (MpcSpline.new-candidate nk md td cd tsc)
+                                       band-k (* (if (= (Int.mod k 2) 1) 1.32 0.76) sub-sc)
+                                       sd-k   (+ seed (+ (* pool-id 99194853) (* k 26544357)))]
+                                   (do
+                                     (MpcSpline.sample-perturbed!
+                                       &base-c (DialMpc.sigma mpc) band-k @(DialMpc.ar1-corr mpc)
+                                       @(DialMpc.torus-sigma mpc) @(DialMpc.codesign-sigma mpc)
+                                       @(DialMpc.codesign-lo mpc) @(DialMpc.codesign-hi mpc)
+                                       sd-k &tmp)
+                                     tmp)))))
+                      v-wm (eval-on-world-model mpc wm critic z0 &cand gamma)
+                      a0   (MpcSpline.eval-motor-at &cand 0.0)
+                      pen  (let [acc 0.0]
+                             (do
+                               (for [m 0 md]
+                                 (let [am @(Array.unsafe-nth &a0 m)]
+                                   (set! acc (+ acc (* am am)))))
+                               (* action-reg acc)))
+                      rk   (- v-wm pen)]
+                  (do
+                    (Array.aset-uninitialized! &cands k cand)
+                    (Array.aset! &rews k rk))))
+
+              (for [rank 0 ne]
+                (let [rk-best -1000000000.0
+                      ik-best 0]
+                  (do
+                    (for [k 0 ns]
+                      (when (and (not @(Array.unsafe-nth &picked k))
+                                 (> @(Array.unsafe-nth &rews k) rk-best))
+                        (do
+                          (set! rk-best @(Array.unsafe-nth &rews k))
+                          (set! ik-best k))))
+                    (Array.aset! &picked ik-best true)
+                    (Array.aset! &el-idx rank ik-best)
+                    (set! el-sum (+ el-sum rk-best))
+                    (when (= rank 0)
+                      (do
+                        (set! r-max rk-best)
+                        (set! best-k ik-best))))))
+
+              (let [el-temp  (let [t (* @(DialMpc.temp mpc) 0.65)] (if (> t 0.05) t 0.05))
+                    opt-c    (MpcSpline.new-candidate nk md td cd tsc)
+                    el-wts   (Array.replicate ne &0.0)
+                    el-torus (Array.replicate (* ne (if (> td 0) td 1)) &0.0)
+                    w-sum    0.0
+                    opt-ks   (MpcCandidate.knots &opt-c)
+                    opt-cs   (MpcCandidate.codesign &opt-c)
+                    var-k0   (Array.replicate md &0.0)]
+                (do
+                  (for [rank 0 ne]
+                    (let [ki  @(Array.unsafe-nth &el-idx rank)
+                          ri  @(Array.unsafe-nth &rews ki)
+                          we  (Double.exp (NnAct.clamp-val (/ (- ri r-max) el-temp) -16.0 0.0))
+                          ci  (Array.unsafe-nth &cands ki)
+                          cks (MpcCandidate.knots ci)
+                          ctr (MpcCandidate.torus ci)
+                          ccs (MpcCandidate.codesign ci)]
+                      (do
+                        (Array.aset! &el-wts rank we)
+                        (set! w-sum (+ w-sum we))
+                        (for [j 0 (* nk md)]
+                          (Array.aset! opt-ks j (+ @(Array.unsafe-nth opt-ks j) (* @(Array.unsafe-nth cks j) we))))
+                        (for [g 0 td]
+                          (Array.aset! &el-torus (+ (* rank td) g) @(Array.unsafe-nth ctr g)))
+                        (for [c 0 cd]
+                          (Array.aset! opt-cs c (+ @(Array.unsafe-nth opt-cs c) (* @(Array.unsafe-nth ccs c) we)))))))
+
+                  (let [inv-w (/ 1.0 (if (> w-sum 0.000001) w-sum 0.000001))]
+                    (do
+                      (for [j 0 (* nk md)]
+                        (Array.aset! opt-ks j (* @(Array.unsafe-nth opt-ks j) inv-w)))
+                      (for [c 0 cd]
+                        (Array.aset! opt-cs c (* @(Array.unsafe-nth opt-cs c) inv-w)))
+                      (when (> td 0)
+                        (let [f-mean (NnTorus.frechet-mean-scaled &el-torus &el-wts ne td tsc)
+                              opt-tr (MpcCandidate.torus &opt-c)]
+                          (for [g 0 td]
+                            (Array.aset! opt-tr g @(Array.unsafe-nth &f-mean g)))))
+                      (for [rank 0 ne]
+                        (let [ki  @(Array.unsafe-nth &el-idx rank)
+                              wm-e (* @(Array.unsafe-nth &el-wts rank) inv-w)
+                              cks (MpcCandidate.knots (Array.unsafe-nth &cands ki))]
+                          (for [m 0 md]
+                            (let [dm (- @(Array.unsafe-nth cks m) @(Array.unsafe-nth opt-ks m))]
+                              (Array.aset! &var-k0 m (+ @(Array.unsafe-nth &var-k0 m) (* (* dm dm) wm-e)))))))))
+
+                  (Array.aset-uninitialized! &sums pool-id
+                    (DialBatchSummary.init
+                      opt-c
+                      (MpcSpline.blend-candidates (Array.unsafe-nth &cands best-k)
+                                                  (Array.unsafe-nth &cands best-k) 0.0)
+                      var-k0
+                      r-max
+                      (/ el-sum (Double.from-int ne))
+                      @(Array.unsafe-nth &rews 0)
+                      true)))))))
+        (reduce-pools! mpc &sums td-surprise))))
+)
