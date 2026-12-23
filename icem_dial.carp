@@ -4,7 +4,7 @@
 ;;   - Slot-0 nominal System-1 policy baseline (`r-nominal` for exact AWAC advantage!)
 ;;   - Slot-1 warm-started elite mean + Slot-2 uncorrupted Top-1 champion survivor
 ;;   - Exact Top-`E` elite selection + softmax weighting
-;;   - Fréchet circular mean on `(S^1)^G` torus gait/phase dimensions
+;;   - Fréchet circular mean on `(S^1)^G` periodic torus dimensions
 ;;   - Online DIAL-MPC elite-variance covariance annealing + TD-surprise `sigma`-widening
 ;;   - Multi-batch / multi-workgroup pooled reduction (`reduce-pools!`)!
 ;; =============================================================================
@@ -206,7 +206,7 @@
                 r-nom
                 true)))))))
 
-  ;; Reduces `1..P` pooled `DialBatchSummary` packets (`shaders_sim.carp` L3545-3665),
+  ;; Reduces `1..P` pooled `DialBatchSummary` packets,
   ;; anneals `sigma` via pooled elite variance + `td-surprise` widening, updates the
   ;; warm-started `elite-mean` and uncorrupted `champion`, and returns the execution candidate
   ;; (blending `70%` Top-`E` elite mean + `30%` Top-1 champion)!
@@ -319,15 +319,16 @@
             (plan-pool-batch mpc p nominal-cand eval-cand-fn seed)))
         (reduce-pools! mpc &sums td-surprise))))
 
-  ;; Evaluates a spline `MpcCandidate` over `horizon` steps in a `LatentWorldModel` + `TdLambdaCritic`!
+  ;; Evaluates a product-space `MpcCandidate` over `horizon` steps in a `LatentWorldModel` + `TdLambdaCritic`!
+  ;; Automatically packs `[spline_ctrl(u)..., torus..., codesign...]` up to `wm.act-dim`.
   (defn eval-on-world-model [mpc wm critic z0 cand gamma]
     (let [H       @(DialMpc.horizon mpc)
-          md      @(DialMpc.motor-dim mpc)
           ld      @(LatentWorldModel.lat-dim wm)
+          ad      @(LatentWorldModel.act-dim wm)
           z       0.0
           z-cur   (Array.replicate ld &z)
           z-nxt   (Array.replicate ld &z)
-          a-step  (Array.replicate md &z)
+          a-step  (Array.replicate ad &z)
           nz0     (Array.length z0)
           h-den   (if (> H 1) (Double.from-int (- H 1)) 1.0)
           ret-acc 0.0
@@ -338,7 +339,7 @@
         (for [st 0 H]
           (let [u (/ (Double.from-int st) h-den)]
             (do
-              (MpcSpline.eval-motor-at! cand u &a-step)
+              (MpcSpline.eval-action-at! cand u &a-step)
               (LatentWorldModel.step-latent! wm &z-cur &a-step &z-nxt)
               (let [rh (LatentWorldModel.predict-reward wm &z-nxt &a-step)]
                 (do

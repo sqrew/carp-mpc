@@ -13,9 +13,9 @@
   torus-dim    Int
   codesign-dim Int
   torus-scale  Double
-  knots        (Array Double) ;; n-knots * motor-dim (flat row-major: knot k, motor m)
-  torus        (Array Double) ;; torus-dim angles on (S^1)^G (wrapped to [-pi/scale, pi/scale])
-  codesign     (Array Double) ;; codesign-dim continuous morphology / co-design parameters
+  knots        (Array Double) ;; n-knots * motor-dim (flat row-major: knot k, channel m)
+  torus        (Array Double) ;; torus-dim periodic coordinates on (S^1)^G (wrapped to [-pi/scale, pi/scale])
+  codesign     (Array Double) ;; codesign-dim static plant / co-design parameters
 ])
 
 (defmodule MpcSpline
@@ -92,7 +92,37 @@
         (eval-motor-at! cand u &out)
         out)))
 
-  ;; Receding-horizon warm-start shift (`shaders_sim.carp` L3065-3070):
+  ;; Evaluates the full product-space action `[spline_ctrl(u)..., torus..., codesign...]` at `u in [0, 1]`
+  ;; into `out-act` (truncating or zero-padding cleanly to `(Array.length out-act)`).
+  (defn eval-action-at! [cand u out-act]
+    (let [md    @(MpcCandidate.motor-dim cand)
+          td    @(MpcCandidate.torus-dim cand)
+          cd    @(MpcCandidate.codesign-dim cand)
+          n-out (Array.length out-act)
+          tr    (MpcCandidate.torus cand)
+          cs    (MpcCandidate.codesign cand)
+          m-tmp (eval-motor-at cand u)]
+      (do
+        (for [i 0 n-out]
+          (let [val (if (< i md)
+                      @(Array.unsafe-nth &m-tmp i)
+                      (if (< i (+ md td))
+                        @(Array.unsafe-nth tr (- i md))
+                        (if (< i (+ (+ md td) cd))
+                          @(Array.unsafe-nth cs (- i (+ md td)))
+                          0.0)))]
+            (Array.aset! out-act i val))))))
+
+  (defn eval-action-at [cand u]
+    (let [tot (+ (+ @(MpcCandidate.motor-dim cand) @(MpcCandidate.torus-dim cand))
+                 @(MpcCandidate.codesign-dim cand))
+          z   0.0
+          out (Array.replicate tot &z)]
+      (do
+        (eval-action-at! cand u &out)
+        out)))
+
+  ;; Receding-horizon warm-start shift:
   ;; Slides knot `k` forward toward knot `min(k + 1, K - 1)` by `shift-frac` (e.g. `0.24`).
   (defn shift-forward! [cand shift-frac]
     (let [nk @(MpcCandidate.n-knots cand)

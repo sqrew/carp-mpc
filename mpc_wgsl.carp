@@ -3,13 +3,14 @@
 ;; Composable Dawn/Tint-Strict WebGPU (`WGSL`) Parallel Rollout & Multi-WG
 ;; Reduction Compute Generators (`MpcWGSL`):
 ;;   - Pluggable WGSL user hooks:
-;;       `fn mpc_rollout_step(state: ptr<function, vec4<f32>>, act_lo: vec4<f32>, act_hi: vec4<f32>, step_i: u32, goal: vec4<f32>) -> f32`
+;;       `fn mpc_rollout_step(state: ptr<function, vec4<f32>>, act_lo: vec4<f32>, act_hi: vec4<f32>, torus_act: vec4<f32>, step_i: u32, goal: vec4<f32>) -> f32`
 ;;       `fn mpc_terminal_value(state: vec4<f32>, goal: vec4<f32>) -> f32`
-;;   - `dial-mpc-rollout-compute-wgsl` (`@workgroup_size(32)`): 3-knot smoothstep
+;;   - `dial-mpc-rollout-compute-wgsl-cfg` (`@workgroup_size(32)`): 3-knot smoothstep
 ;;     splines, AR(1) noise, slot-0 nominal + slot-1 warm mean + slot-8 champion,
-;;     Top-6 elite bitmask selection, Fréchet circular mean, DIAL-MPC covariance
-;;     annealing, & multi-WG pool packet output (ZERO early returns above `workgroupBarrier()`!)
-;;   - `dial-mpc-pool-reduce-compute-wgsl` (`@workgroup_size(32)`): multi-WG pool reducer
+;;     Top-6 elite bitmask selection, parameterized `(S^1)^4` Fréchet circular mean,
+;;     DIAL-MPC covariance annealing, & multi-WG pool packet output
+;;     (ZERO early returns above `workgroupBarrier()`!)
+;;   - `dial-mpc-pool-reduce-compute-wgsl-cfg` (`@workgroup_size(32)`): multi-WG pool reducer
 ;;   - `manifold-mppi-compute-wgsl` (`@workgroup_size(64)`): `SO(3)` geodesic parallel
 ;;     transport + Homotopy-Cluster Softmax + commitment hysteresis over pluggable `fn mpc_world_sdf(p: vec3<f32>) -> f32`!
 ;; =============================================================================
@@ -18,18 +19,20 @@
 
 (defmodule MpcWGSL
   ;; Composable parallel 32-thread DIAL-MPC / iCEM rollout & elite-variance reducer
-  ;; with pluggable `user-hooks-wgsl` defining `mpc_rollout_step` and `mpc_terminal_value`.
-  (defn dial-mpc-rollout-compute-wgsl [horizon n-pools user-hooks-wgsl]
-    (let [hz (if (>= horizon 2) horizon 20)
-          np (if (>= n-pools 1) n-pools 1)]
+  ;; with configurable `torus-scale` and pluggable `user-hooks-wgsl`.
+  (defn dial-mpc-rollout-compute-wgsl-cfg [horizon n-pools torus-scale user-hooks-wgsl]
+    (let [hz  (if (>= horizon 2) horizon 20)
+          np  (if (>= n-pools 1) n-pools 1)
+          tsc (if (> (Double.abs torus-scale) 0.000001) torus-scale 1.0)]
       (String.concat &[
         (NnWGSL.dense-cfc-torus-lib-wgsl)
         @user-hooks-wgsl
         @"
-const MPC_HORIZON : u32 = " (Int.str hz) @"u;
-const MPC_POOLS   : u32 = " (Int.str np) @"u;
-const MPC_PLAN_ST : u32 = 20u;
-const MPC_POOL_ST : u32 = 24u;
+const MPC_HORIZON     : u32 = " (Int.str hz) @"u;
+const MPC_POOLS       : u32 = " (Int.str np) @"u;
+const MPC_PLAN_ST     : u32 = 20u;
+const MPC_POOL_ST     : u32 = 24u;
+const MPC_TORUS_SCALE : f32 = " (Double.str tsc) @";
 
 @group(0) @binding(0) var<storage, read>       state_goal_in : array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       nominal_in    : array<vec4<f32>>;
@@ -77,7 +80,7 @@ fn cs_main(
   let base1_hi = select(a_sp_hi, mix(a_sp_hi, wg_plan_in[3], 0.55), has_warm);
   let base2_lo = select(a_sp_lo, mix(a_sp_lo, wg_plan_in[4], 0.45), has_warm);
   let base2_hi = select(a_sp_hi, mix(a_sp_hi, wg_plan_in[5], 0.45), has_warm);
-  let base_glo = select(g_sp_lo, nn_torus_circ_lerp4(g_sp_lo, wg_plan_in[6], 0.62, 4.0), has_warm);
+  let base_glo = select(g_sp_lo, nn_torus_circ_lerp4(g_sp_lo, wg_plan_in[6], 0.62, MPC_TORUS_SCALE), has_warm);
 
   var k0_lo = base0_lo; var k0_hi = base0_hi;
   var k1_lo = base1_lo; var k1_hi = base1_hi;
@@ -120,8 +123,8 @@ fn cs_main(
     k1_hi = clamp(base1_hi + n1_hi, vec4<f32>(-1.0), vec4<f32>(1.0));
     k2_lo = clamp(base2_lo + n2_lo, vec4<f32>(-1.0), vec4<f32>(1.0));
     k2_hi = clamp(base2_hi + n2_hi, vec4<f32>(-1.0), vec4<f32>(1.0));
-    let dg = vec4<f32>(nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng)) * (0.28 * band_k);
-    cand_g = nn_torus_wrap4(base_glo + dg, 4.0);
+    let dg = vec4<f32>(nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng)) * ((1.12 / MPC_TORUS_SCALE) * band_k);
+    cand_g = nn_torus_wrap4(base_glo + dg, MPC_TORUS_SCALE);
   }
 
   wg_k0_lo[tid] = k0_lo; wg_k0_hi[tid] = k0_hi;
@@ -187,15 +190,15 @@ fn cs_main(
         opt0_lo += wg_k0_lo[k] * wm; opt0_hi += wg_k0_hi[k] * wm;
         opt1_lo += wg_k1_lo[k] * wm; opt1_hi += wg_k1_hi[k] * wm;
         opt2_lo += wg_k2_lo[k] * wm; opt2_hi += wg_k2_hi[k] * wm;
-        g_cos   += cos(wg_g_lo[k] * 4.0) * wm;
-        g_sin   += sin(wg_g_lo[k] * 4.0) * wm;
+        g_cos   += cos(wg_g_lo[k] * MPC_TORUS_SCALE) * wm;
+        g_sin   += sin(wg_g_lo[k] * MPC_TORUS_SCALE) * wm;
       }
     }
     let inv_m = 1.0 / max(w_mot, 1e-6);
     opt0_lo *= inv_m; opt0_hi *= inv_m;
     opt1_lo *= inv_m; opt1_hi *= inv_m;
     opt2_lo *= inv_m; opt2_hi *= inv_m;
-    let opt_g = nn_torus_frechet_finish4(g_sin, g_cos, 4.0);
+    let opt_g = nn_torus_frechet_finish4(g_sin, g_cos, MPC_TORUS_SCALE);
 
     var var_alo = vec4<f32>(0.0);
     var var_ahi = vec4<f32>(0.0);
@@ -250,15 +253,20 @@ fn cs_main(
 "
       ])))
 
+  (defn dial-mpc-rollout-compute-wgsl [horizon n-pools user-hooks-wgsl]
+    (dial-mpc-rollout-compute-wgsl-cfg horizon n-pools 1.0 user-hooks-wgsl))
+
   ;; Multi-WG pooled DIAL-MPC reducer (`MPC_POOLS` sub-workgroups -> unified `plan_buf`)
-  (defn dial-mpc-pool-reduce-compute-wgsl [n-pools]
-    (let [np (if (>= n-pools 1) n-pools 4)]
+  (defn dial-mpc-pool-reduce-compute-wgsl-cfg [n-pools torus-scale]
+    (let [np  (if (>= n-pools 1) n-pools 4)
+          tsc (if (> (Double.abs torus-scale) 0.000001) torus-scale 1.0)]
       (String.concat &[
         (NnWGSL.dense-cfc-torus-lib-wgsl)
         @"
-const MPC_POOLS   : u32 = " (Int.str np) @"u;
-const MPC_PLAN_ST : u32 = 20u;
-const MPC_POOL_ST : u32 = 24u;
+const MPC_POOLS       : u32 = " (Int.str np) @"u;
+const MPC_PLAN_ST     : u32 = 20u;
+const MPC_POOL_ST     : u32 = 24u;
+const MPC_TORUS_SCALE : f32 = " (Double.str tsc) @";
 
 @group(0) @binding(0) var<storage, read_write> pool_buf : array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> plan_buf : array<vec4<f32>>;
@@ -302,8 +310,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         p_o0_lo += pool_buf[eb + 0u] * wp; p_o0_hi += pool_buf[eb + 1u] * wp;
         p_o1_lo += pool_buf[eb + 2u] * wp; p_o1_hi += pool_buf[eb + 3u] * wp;
         p_o2_lo += pool_buf[eb + 4u] * wp; p_o2_hi += pool_buf[eb + 5u] * wp;
-        gc_lo   += cos(pool_buf[eb + 6u] * 4.0) * wp;
-        gs_lo   += sin(pool_buf[eb + 6u] * 4.0) * wp;
+        gc_lo   += cos(pool_buf[eb + 6u] * MPC_TORUS_SCALE) * wp;
+        gs_lo   += sin(pool_buf[eb + 6u] * MPC_TORUS_SCALE) * wp;
         p_vlo   += pool_buf[eb + 19u] * wp;
         p_vhi   += pool_buf[eb + 20u] * wp;
       }
@@ -315,7 +323,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     p_o1_lo *= inv_w; p_o1_hi *= inv_w;
     p_o2_lo *= inv_w; p_o2_hi *= inv_w;
     p_vlo   *= inv_w; p_vhi   *= inv_w;
-    let p_glo = nn_torus_frechet_finish4(gs_lo, gc_lo, 4.0);
+    let p_glo = nn_torus_frechet_finish4(gs_lo, gc_lo, MPC_TORUS_SCALE);
 
     let win_eb = (pool0 + best_pw) * MPC_POOL_ST;
     plan_buf[pb + 0u]  = mix(p_o0_lo, p_o1_lo, 0.24);
@@ -344,8 +352,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "
       ])))
 
+  (defn dial-mpc-pool-reduce-compute-wgsl [n-pools]
+    (dial-mpc-pool-reduce-compute-wgsl-cfg n-pools 1.0))
+
   ;; 64-thread `SO(3)` Geodesic Parallel-Transport Surface-Manifold MPPI with
-  ;; Homotopy-Cluster Softmax (`distance(car[i], car[best]) < R_basin`) & Commitment Hysteresis!
+  ;; Homotopy-Cluster Softmax (`distance(wp[i], wp[best]) < R_basin`) & Commitment Hysteresis!
   ;; Accepts pluggable `user-sdf-wgsl` defining `fn mpc_world_sdf(p: vec3<f32>) -> f32`.
   (defn manifold-mppi-compute-wgsl [user-sdf-wgsl]
     (String.concat &[
@@ -356,7 +367,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(1) var<storage, read_write> mppi_state   : array<vec4<f32>>;
 
 var<workgroup> wg_c_rew : array<f32, 64>;
-var<workgroup> wg_c_car : array<vec3<f32>, 64>;
+var<workgroup> wg_c_wp  : array<vec3<f32>, 64>;
 var<workgroup> wg_c_act : array<vec4<f32>, 64>;
 
 fn mpc_safe_norm(v: vec3<f32>, fb: vec3<f32>) -> vec3<f32> {
@@ -386,22 +397,25 @@ fn cs_main(
   @builtin(workgroup_id)        wg_id: vec3<u32>,
   @builtin(local_invocation_id) lid:   vec3<u32>
 ) {
-  let agent = wg_id.x;
-  let tid   = lid.x;
-  let sd_0  = 0.30;
+  let agent  = wg_id.x;
+  let tid    = lid.x;
+  let in_p   = pose_goal_in[agent * 3u + 0u];
+  let in_f   = pose_goal_in[agent * 3u + 1u];
+  let in_g   = pose_goal_in[agent * 3u + 2u];
+  let sd_0   = select(0.30, in_p.w, in_p.w > 0.01);
+  let spd_0  = select(3.80, in_f.w, in_f.w > 0.05);
 
-  var pos_3d = pose_goal_in[agent * 3u + 0u].xyz;
-  let fwd_h  = pose_goal_in[agent * 3u + 1u].xyz;
-  let goal_p = pose_goal_in[agent * 3u + 2u].xyz;
-  let r_bas  = max(pose_goal_in[agent * 3u + 2u].w, 1.80);
+  var pos_3d = in_p.xyz;
+  let fwd_h  = in_f.xyz;
+  let goal_p = in_g.xyz;
+  let r_bas  = max(in_g.w, 1.80);
 
   var n_surf = mpc_world_normal(pos_3d);
   let d_init = mpc_world_sdf(pos_3d);
-  if (d_init < 2.40) {
+  if (d_init < sd_0 * 6.0) {
     pos_3d += n_surf * (sd_0 - d_init);
     n_surf  = mpc_world_normal(pos_3d);
   }
-  let pos_0 = pos_3d;
   let e1_0  = mpc_safe_norm(fwd_h - n_surf * dot(fwd_h, n_surf), mpc_tan_fb(n_surf));
   let e2_0  = mpc_safe_norm(cross(n_surf, e1_0), vec3<f32>(0.0, 0.0, 1.0));
 
@@ -411,7 +425,7 @@ fn cs_main(
 
   let prev_act = mppi_state[agent * 3u + 0u];
   let prev_tw  = mppi_state[agent * 3u + 1u];
-  let prev_car = mppi_state[agent * 3u + 2u];
+  let prev_wp  = mppi_state[agent * 3u + 2u];
   let same_pln = (prev_tw.w > 0.5) && (abs(dot(prev_tw.xyz, n_surf)) < 0.55);
   let pt_proj  = mpc_safe_norm(prev_tw.xyz - n_surf * dot(prev_tw.xyz, n_surf), gt_dir);
   let prev_ang = select(goal_ang, atan2(dot(pt_proj, e2_0), dot(pt_proj, e1_0)), same_pln);
@@ -420,14 +434,14 @@ fn cs_main(
   var ang0  = goal_ang;
   var turn1 = 0.0;
   var turn2 = 0.0;
-  var spd_k = 3.95;
+  var spd_k = spd_0;
   let is_compass = (tid >= 16u) && (tid < 48u);
 
   if (tid == 0u) {
     ang0  = prev_ang;
     turn1 = prev_act.y;
     turn2 = prev_act.z;
-    spd_k = clamp(select(3.95, prev_act.w, prev_tw.w > 0.5), 2.4, 5.4);
+    spd_k = select(spd_0, prev_act.w, prev_tw.w > 0.5 && prev_act.w > 0.05);
   } else if (tid < 16u) {
     ang0  = prev_ang + nn_rand_sym(&rng) * 0.32;
     turn1 = clamp(prev_act.y + nn_rand_sym(&rng) * 0.42, -2.4, 2.4);
@@ -447,7 +461,7 @@ fn cs_main(
   let dt_sub  = 0.08;
   var tot_ret = -(1.0 - cos(ang0 - goal_ang)) * 0.25;
   var gamma_k = 1.0;
-  var carrot  = pos_3d;
+  var wp_mid  = pos_3d;
   var d_prev  = distance(pos_3d, goal_p);
 
   for (var st = 0u; st < 24u; st = st + 1u) {
@@ -485,7 +499,7 @@ fn cs_main(
       } else {
         pos_3d += tan_dir * ds_sub;
         let d_cur = mpc_world_sdf(pos_3d);
-        if (d_cur < 0.96) {
+        if (d_cur < sd_0 + 0.72) {
           let nn1 = mpc_world_normal(pos_3d);
           pos_3d += nn1 * (sd_0 - d_cur);
           let dc2 = mpc_world_sdf(pos_3d);
@@ -504,12 +518,12 @@ fn cs_main(
     tot_ret   += gamma_k * step_r;
     gamma_k   *= 0.96;
     d_prev     = d_cur;
-    if (st == 6u) { carrot = pos_3d; }
+    if (st == 6u) { wp_mid = pos_3d; }
   }
   tot_ret -= 2.85 * distance(pos_3d, goal_p);
 
   wg_c_rew[tid] = tot_ret;
-  wg_c_car[tid] = carrot;
+  wg_c_wp[tid]  = wp_mid;
   workgroupBarrier();
 
   if (tid == 0u) {
@@ -521,33 +535,33 @@ fn cs_main(
         best_t = i;
       }
     }
-    let has_prev = prev_car.w > 0.5;
-    if (has_prev && same_pln && (distance(wg_c_car[best_t], wg_c_car[0]) > r_bas) && (max_r < wg_c_rew[0] + 0.44)) {
+    let has_prev = prev_wp.w > 0.5;
+    if (has_prev && same_pln && (distance(wg_c_wp[best_t], wg_c_wp[0]) > r_bas) && (max_r < wg_c_rew[0] + 0.44)) {
       best_t = 0u;
       max_r  = wg_c_rew[0];
     }
 
-    let best_car = wg_c_car[best_t];
-    var w_sum    = 0.0;
-    var blend    = vec3<f32>(0.0);
+    let best_wp = wg_c_wp[best_t];
+    var w_sum   = 0.0;
+    var blend   = vec3<f32>(0.0);
     for (var i = 0u; i < 64u; i = i + 1u) {
-      if (distance(wg_c_car[i], best_car) < r_bas) {
+      if (distance(wg_c_wp[i], best_wp) < r_bas) {
         let w = exp(clamp((wg_c_rew[i] - max_r) / 0.72, -18.0, 0.0));
         w_sum += w;
-        blend += wg_c_car[i] * w;
+        blend += wg_c_wp[i] * w;
       }
     }
-    var win_car = select(best_car, blend / w_sum, w_sum > 1e-6);
-    let dc_w    = mpc_world_sdf(win_car);
+    var win_wp = select(best_wp, blend / w_sum, w_sum > 1e-6);
+    let dc_w   = mpc_world_sdf(win_wp);
     if (dc_w < sd_0 - 0.02) {
-      win_car += mpc_world_normal(win_car) * (sd_0 - dc_w);
+      win_wp += mpc_world_normal(win_wp) * (sd_0 - dc_w);
     }
 
     let win_act = wg_c_act[best_t];
     let win_tw0 = normalize(e1_0 * cos(win_act.x) + e2_0 * sin(win_act.x));
     mppi_state[agent * 3u + 0u] = win_act;
     mppi_state[agent * 3u + 1u] = vec4<f32>(win_tw0, 1.0);
-    mppi_state[agent * 3u + 2u] = vec4<f32>(win_car, 1.0);
+    mppi_state[agent * 3u + 2u] = vec4<f32>(win_wp, 1.0);
   }
 }
 "

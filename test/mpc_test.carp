@@ -116,11 +116,11 @@
                             "MpcSpline has C^1 zero-slope continuity across interior knots"))))))
 
       ;; -----------------------------------------------------------------------
-      ;; 2. `DialMpc` + `LatentWorldModel` Nonlinear Control & `sigma` Annealing
+      ;; 2. `DialMpc` + Generalized `LatentWorldModel` Product-Space Control & Annealing
       ;; -----------------------------------------------------------------------
-      (let [wm      (LatentWorldModel.new 4 4 777)
+      (let [wm      (LatentWorldModel.new 4 7 777) ;; Full 7D product action: 4 spline + 2 torus + 1 codesign!
             critic  (TdLambdaCritic.new 4 0.90 0.80 0.04 888)
-            mpc     (DialMpc.new 24 6 3 3 4 2 1 1.0 8) ;; 3 pools x 24 = 72 trajectories!
+            mpc     (DialMpc.new 24 6 3 3 4 2 1 1.0 8) ;; 3 pools x 24 = 72 trajectories
             z-state [-0.80 0.70 -0.65 0.55]
             d2-init (nl-goal-dist2 &z-state)]
         (do
@@ -135,12 +135,16 @@
                   act [(nn-pcg-sym (+ sd 4))
                        (nn-pcg-sym (+ sd 5))
                        (nn-pcg-sym (+ sd 6))
-                       (nn-pcg-sym (+ sd 7))]
+                       (nn-pcg-sym (+ sd 7))
+                       (* 3.14 (nn-pcg-sym (+ sd 8)))
+                       (* 3.14 (nn-pcg-sym (+ sd 9)))
+                       (nn-pcg-sym (+ sd 10))]
                   zn  (nl-plant-step &zp &act)
-                  rt  (+ (+ (* 0.60 @(Array.unsafe-nth &zn 0))
-                            (* -0.60 @(Array.unsafe-nth &zn 1)))
-                         (+ (* 0.60 @(Array.unsafe-nth &zn 2))
-                            (* -0.60 @(Array.unsafe-nth &zn 3))))]
+                  rt  (+ (+ (+ (* 0.60 @(Array.unsafe-nth &zn 0))
+                               (* -0.60 @(Array.unsafe-nth &zn 1)))
+                            (+ (* 0.60 @(Array.unsafe-nth &zn 2))
+                               (* -0.60 @(Array.unsafe-nth &zn 3))))
+                         (* 0.15 @(Array.unsafe-nth &act 6)))]
               (ignore (LatentWorldModel.train-step! &wm &zp &act &zn rt 0.095))))
 
           (let [sig-init (DialMpc.mean-sigma &mpc)
@@ -182,7 +186,7 @@
       ;;    + Commitment Hysteresis + `0 -> 90 -> 180 deg` Ceiling Geodesic Transport!
       ;; -----------------------------------------------------------------------
       (let [mm-pil (ManifoldMppi.new 64 24 0.16 0.30 2.10)
-            _nj    (ManifoldMppi.set-allow-jumps! &mm-pil false)
+            _nj    (ManifoldMppi.set-allow-ballistic! &mm-pil false)
             sdf-p  floor-and-pillar-sdf
             p-strt (Vector3.init 0.0 0.30 -2.75)
             f-hint (Vector3.init 0.0 0.0 1.0)
@@ -246,7 +250,7 @@
         (Result.Success ctx)
           (let [hooks @"
 fn mpc_rollout_step(st: ptr<function, vec4<f32>>, a_lo: vec4<f32>, a_hi: vec4<f32>, g_lo: vec4<f32>, step_i: u32, goal: vec4<f32>) -> f32 {
-  *st = clamp(*st * 0.90 + (a_lo * 0.30 + a_hi * 0.05 + cos(g_lo * 4.0) * 0.02), vec4<f32>(-2.5), vec4<f32>(2.5));
+  *st = clamp(*st * 0.90 + (a_lo * 0.30 + a_hi * 0.05 + cos(g_lo) * 0.02), vec4<f32>(-2.5), vec4<f32>(2.5));
   return -distance(*st, goal) * 0.15 - f32(step_i) * 0.0001;
 }
 fn mpc_terminal_value(st: vec4<f32>, goal: vec4<f32>) -> f32 {
@@ -258,18 +262,26 @@ fn mpc_world_sdf(p: vec3<f32>) -> f32 {
   return min(p.y, length(p.xz) - 1.15);
 }
 "
-                sh-dial   (MpcWGSL.dial-mpc-rollout-compute-wgsl 20 4 &hooks)
-                sh-reduce (MpcWGSL.dial-mpc-pool-reduce-compute-wgsl 4)
-                sh-manif  (MpcWGSL.manifold-mppi-compute-wgsl &sdf-hook)
-                ok1       (verify-wgsl-pipeline ctx &sh-dial   "cs_main")
-                ok2       (verify-wgsl-pipeline ctx &sh-reduce "cs_main")
-                ok3       (verify-wgsl-pipeline ctx &sh-manif  "cs_main")]
+                sh-dial    (MpcWGSL.dial-mpc-rollout-compute-wgsl 20 4 &hooks)
+                sh-dial-c  (MpcWGSL.dial-mpc-rollout-compute-wgsl-cfg 16 2 6.2831853 &hooks)
+                sh-reduce  (MpcWGSL.dial-mpc-pool-reduce-compute-wgsl 4)
+                sh-red-c   (MpcWGSL.dial-mpc-pool-reduce-compute-wgsl-cfg 2 6.2831853)
+                sh-manif   (MpcWGSL.manifold-mppi-compute-wgsl &sdf-hook)
+                ok1        (verify-wgsl-pipeline ctx &sh-dial   "cs_main")
+                ok1c       (verify-wgsl-pipeline ctx &sh-dial-c "cs_main")
+                ok2        (verify-wgsl-pipeline ctx &sh-reduce "cs_main")
+                ok2c       (verify-wgsl-pipeline ctx &sh-red-c  "cs_main")
+                ok3        (verify-wgsl-pipeline ctx &sh-manif  "cs_main")]
             (do
               (WGPU.free-context ctx)
               (set! state (Test.assert-true &state ok1
                             "RX 580 WGSL pipeline: MpcWGSL.dial-mpc-rollout-compute-wgsl (pluggable hooks)"))
+              (set! state (Test.assert-true &state ok1c
+                            "RX 580 WGSL pipeline: MpcWGSL.dial-mpc-rollout-compute-wgsl-cfg (custom torus scale)"))
               (set! state (Test.assert-true &state ok2
                             "RX 580 WGSL pipeline: MpcWGSL.dial-mpc-pool-reduce-compute-wgsl"))
+              (set! state (Test.assert-true &state ok2c
+                            "RX 580 WGSL pipeline: MpcWGSL.dial-mpc-pool-reduce-compute-wgsl-cfg"))
               (set! state (Test.assert-true &state ok3
                             "RX 580 WGSL pipeline: MpcWGSL.manifold-mppi-compute-wgsl (Homotopy-Cluster SO(3))")))))
 
